@@ -22,7 +22,6 @@ message and in `docs/findings/` provenance notes.
 | tests/test_bridge_claude.py | tests/test_bridge_claude.py | module path adapted |
 | tests/test_codex_websocket.py | tests/test_codex_websocket.py | module path adapted |
 | tests/test_codex_websocket_adapter.py | tests/test_codex_websocket_adapter.py | imports adapted |
-
 | docs/findings/native-agent-messaging-{protocols,claude,codex,evidence}.md | docs/findings/ | cctrl-specific sections, private machine names and local thread ids removed; provenance header added |
 | docs/bridge-daemon-migration.md | docs/bridge-daemon-migration.md | renamed commands from `cctrl bridge ...` to `chm ...` |
 

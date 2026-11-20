@@ -216,7 +216,11 @@ def run_checks(timeout: float = DEFAULT_TIMEOUT, root: Optional[Path] = None) ->
         check_daemon(state_root),
         check_inbound(),
     ]
-    return {"ok": not any(c["status"] == "fail" for c in checks), "checks": checks}
+    tools_missing = all(c["status"] == "warn" and "not found" in c["summary"] for c in checks if c["id"] in ("claude", "codex"))
+    report: Dict[str, Any] = {"ok": not any(c["status"] == "fail" for c in checks), "checks": checks}
+    if tools_missing:
+        report["verdict"] = "warn"  # neither claude nor codex is installed: ok to run, nothing to bridge
+    return report
 
 
 def render(report: Dict[str, Any]) -> str:
@@ -227,7 +231,8 @@ def render(report: Dict[str, Any]) -> str:
             lines.append(f"       fix: {item['fix']}")
     failed = sum(1 for c in report["checks"] if c["status"] == "fail")
     warned = sum(1 for c in report["checks"] if c["status"] == "warn")
-    lines.append(f"{'OK' if report['ok'] else 'NOT OK'}: {failed} failed, {warned} warning(s)")
+    word = "NOT OK" if not report["ok"] else ("WARN" if report.get("verdict") == "warn" else "OK")
+    lines.append(f"{word}: {failed} failed, {warned} warning(s)")
     return "\n".join(lines)
 
 

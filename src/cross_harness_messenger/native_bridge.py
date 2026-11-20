@@ -1397,7 +1397,9 @@ def main(argv=None):
     parser.add_argument("--fallback", help="optional fallback router: module:Class, cctrl, or a chm.fallback entry point (default none, or CHM_FALLBACK)")
     parser.add_argument("--codex-bin", help="Codex executable (default: CHM_CODEX_BIN, else discovery)")
     parser.add_argument("--root", help="state directory (default: CHM_STATE_DIR, else $XDG_STATE_HOME/chm)")
-    sub = parser.add_subparsers(dest="command", required=True)
+    sub = parser.add_subparsers(dest="command", required=True, metavar="{enable,list,inbox,stop,policy,retire,send,reply,ack,status,mcp,doctor}")
+    sub.add_parser("mcp", help="serve the seven native tools over stdio (handled by `chm`; see `chm mcp --help`)")
+    sub.add_parser("doctor", help="check the setup: Python, claude, codex, state directory, daemon (see `chm doctor --help`)")
     for name in ("enable", "list", "inbox", "stop"):
         item = sub.add_parser(name)
         item.add_argument("--json", action="store_true")
@@ -1439,7 +1441,7 @@ def main(argv=None):
             item.add_argument("--urgent", action="store_true",
                               help="Codex to Claude: accepted for compatibility and now a no-op. Every Codex-to-Claude send goes native by default "
                                    "(an admission prompt may hold it); the fallback router (if configured) is used only when native delivery is impossible before anything is sent")
-    service = sub.add_parser("_serve", help=argparse.SUPPRESS)
+    service = sub.add_parser("_serve")
     service.add_argument("actor")
     service.add_argument("--cwd", required=True)
     args = parser.parse_args(argv)
@@ -1449,6 +1451,8 @@ def main(argv=None):
             os.environ["CHM_CODEX_BIN"] = args.codex_bin
         configure_fallback(args.fallback)
         store = Store(args.root or ns.current().state_root())
+        if args.command in ("mcp", "doctor"):
+            parser.error(f"`{args.command}` is run through the `chm` command, not this module")
         if args.command == "_serve":
             Daemon(store, args.actor, args.cwd).run()
             return 0

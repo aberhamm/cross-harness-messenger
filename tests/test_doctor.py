@@ -207,6 +207,13 @@ class OutputTests(DoctorCase):
         self.assertIn("fix:", proc.stdout)
         self.assertTrue(proc.stdout.strip().endswith("1 failed, 2 warning(s)"), proc.stdout)
 
+    def test_neither_tool_found_reports_warn_not_ok(self):
+        proc = self.run_doctor()
+        self.assertEqual(0, proc.returncode)
+        self.assertTrue(proc.stdout.strip().startswith("[ok") or "WARN:" in proc.stdout, proc.stdout)
+        self.assertIn("WARN: 0 failed", proc.stdout)
+        self.assertNotIn("\nOK:", proc.stdout)
+
     def test_json_report_shape(self):
         code, report = self.report()
         self.assertEqual(["python", "claude", "codex", "state_dir", "daemon", "claude_inbound"],

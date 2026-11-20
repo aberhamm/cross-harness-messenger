@@ -21,6 +21,7 @@ from cross_harness_messenger.transports import claude as bc
 
 class ClaudeTransportTests(unittest.TestCase):
     def setUp(self):
+        self._old_umask = os.umask(0o077)
         base = '/private/tmp' if sys.platform == 'darwin' else '/tmp'
         self.tmp = tempfile.TemporaryDirectory(prefix='chm-claude-', dir=base)
         self.root = Path(self.tmp.name)
@@ -33,6 +34,7 @@ class ClaudeTransportTests(unittest.TestCase):
     def tearDown(self):
         self.endpoint.close()
         self.tmp.cleanup()
+        os.umask(self._old_umask)
 
     def own_target(self):
         return bc.discover_sessions(self.root / 'config')[0]

@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "cross-harness-messenger"
-version = "0.0.0"
+dynamic = ["version"]
 description = "Local messaging between Claude Code and Codex sessions: at most once per id, never silently lost, ambiguous outcomes reconciled."
 readme = "README.md"
 license = { text = "MIT" }
@@ -16,6 +16,9 @@ dev = ["ruff"]
 
 [project.scripts]
 chm = "cross_harness_messenger.cli:main"
+
+[tool.hatch.version]
+path = "src/cross_harness_messenger/__init__.py"
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/cross_harness_messenger"]

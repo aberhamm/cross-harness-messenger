@@ -14,9 +14,9 @@ import sys
 from typing import Any, Callable, Dict, List, Optional, Sequence
 
 from . import native_bridge
+from . import __version__ as SERVER_VERSION
 
 SERVER_NAME = "chm"
-SERVER_VERSION = "0.1.0"
 PROTOCOL_VERSION = "2024-11-05"
 
 _VIEWS = ["actionable", "stranded", "history"]
