@@ -679,7 +679,8 @@ class Store:
         """
         if view not in VIEWS:
             raise ValueError("view must be one of " + ", ".join(VIEWS))
-        marks = lambda names: ",".join("?" * len(names))
+        def marks(names):
+            return ",".join("?" * len(names))
         if view == "actionable":
             where, args = "recipient=? AND kind='message' AND received IS NULL AND status='failed'", [who]
         elif view == "stranded":

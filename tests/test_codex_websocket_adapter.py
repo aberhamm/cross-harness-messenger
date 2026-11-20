@@ -1,5 +1,4 @@
 """Isolated raw-proxy regression: control socket speaks WebSocket, not JSONL."""
-import importlib.util
 import os
 from pathlib import Path
 import sys
@@ -48,7 +47,9 @@ while True:
 class ProxyIntegrationTests(unittest.TestCase):
     def run_client(self, mode='success'):
         with tempfile.TemporaryDirectory() as td:
-            proxy=Path(td)/'codex'; proxy.write_text(PROXY); proxy.chmod(0o700)
+            proxy=Path(td)/'codex'
+            proxy.write_text(PROXY)
+            proxy.chmod(0o700)
             with patch.dict(os.environ, {'CHM_CODEX_APP_SERVER_TRANSPORT':'websocket', 'WS_TEST_MODE':mode}):
                 client=adapter.AppServerClient(adapter.Runtime(str(proxy),'fixture','0.153.4'),
                     socket_path='/fixture/no-live-socket',
@@ -87,13 +88,16 @@ class ProxyIntegrationTests(unittest.TestCase):
         self.assertEqual(self.run_client()['data'], [{'id':'exact-thread'}])
 
     def test_invalid_upgrade_fails_closed(self):
-        with self.assertRaises(adapter.AdapterError) as caught: self.run_client('bad-accept')
+        with self.assertRaises(adapter.AdapterError) as caught:
+            self.run_client('bad-accept')
         self.assertEqual(caught.exception.exit_code, adapter.EXIT_PROTOCOL)
 
     def test_silent_upgrade_shares_handshake_deadline(self):
         start=time.monotonic()
-        with self.assertRaises(adapter.AdapterError) as caught: self.run_client('silent')
+        with self.assertRaises(adapter.AdapterError) as caught:
+            self.run_client('silent')
         self.assertEqual(caught.exception.exit_code, adapter.EXIT_HANDSHAKE)
         self.assertLess(time.monotonic()-start, 1.5)
 
-if __name__=='__main__': unittest.main()
+if __name__=='__main__':
+    unittest.main()

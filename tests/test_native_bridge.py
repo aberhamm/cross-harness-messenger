@@ -634,14 +634,17 @@ class CliProcessTests(unittest.TestCase):
         self.cli("stop", "--json")
         until = time.monotonic() + 5
         while time.monotonic() < until:
-            if not (self.root / "ledger").exists():return
+            if not (self.root / "ledger").exists():
+                return
             store = bridge.Store(self.root / "ledger")
-            if store.endpoint("codex:" + self.env["CODEX_THREAD_ID"]) is None:return
+            if store.endpoint("codex:" + self.env["CODEX_THREAD_ID"]) is None:
+                return
             time.sleep(.05)
         self.fail("owned bridge daemon did not stop")
 
     def queue_calls(self):
-        if not self.log.exists():return []
+        if not self.log.exists():
+            return []
         return [v for line in self.log.read_text().splitlines()
                 if (v := json.loads(line)).get("method") == "thread/queue/add"]
 
@@ -726,11 +729,11 @@ class CliProcessTests(unittest.TestCase):
             self.assertEqual("retired", acked["native_retirement"]["outcome"])
             queue_file = Path(str(self.log) + ".queue")
             self.assertEqual([], json.loads(queue_file.read_text()))
-            methods = [json.loads(l)["method"] for l in self.log.read_text().splitlines()]
+            methods = [json.loads(line)["method"] for line in self.log.read_text().splitlines()]
             self.assertIn("thread/queue/delete", methods)
             again = self.cli("ack", inbound, "--json")
             self.assertEqual(1, methods.count("thread/queue/delete"))
-            self.assertEqual(1, len([1 for l in self.log.read_text().splitlines() if json.loads(l)["method"] == "thread/queue/delete"]))
+            self.assertEqual(1, len([1 for line in self.log.read_text().splitlines() if json.loads(line)["method"] == "thread/queue/delete"]))
             self.assertTrue(again["handled"])
         finally:
             endpoint.close()
@@ -744,7 +747,7 @@ class CliProcessTests(unittest.TestCase):
         self.assertEqual({"value": "Provider Title", "basis": "provider-reported:thread/read"}, env["display_name"])
         self.assertEqual({"value": "vscode", "basis": "provider-reported:thread/read"}, env["reported_source"])
         self.assertEqual({"value": "codex-cli", "basis": "claimed:--harness"}, env["harness"])
-        calls = [json.loads(l) for l in self.log.read_text().splitlines()]
+        calls = [json.loads(line) for line in self.log.read_text().splitlines()]
         # the client reads once; the daemon re-derives the provider-reported fields once
         self.assertEqual(2, len([c for c in calls if c["method"] == "thread/read"]))
         self.assertTrue(all(c["method"] != "thread/resume" for c in calls))
@@ -1297,7 +1300,7 @@ class MailboxRouteUnitTests(unittest.TestCase):
         self.store.create(self.who, self.target, "body", message_id=mid, initial_status="routing", kind="routed")
         with patch.object(ROUTER, "resolve", return_value="peer-a"), \
                 patch.object(ROUTER, "send") as send:
-            with self.assertRaises(bridge.RouteRefused) as caught:
+            with self.assertRaises(bridge.RouteRefused):
                 bridge.route_to_mailbox(self.store, self.who, self.target, "body", mid)
         send.assert_not_called()
         
@@ -1653,8 +1656,8 @@ class DaemonVersionTests(unittest.TestCase):
 
     def test_retire_handled_never_sends_receipts_for_replied_rows(self):
         row = self.current_row()
-        mid = self.handled("codex:me", "q-r", sender="codex:asker", reply="reply-1")
-        plain = self.handled("codex:me", "q-p", sender="codex:asker")
+        self.handled("codex:me", "q-r", sender="codex:asker", reply="reply-1")
+        self.handled("codex:me", "q-p", sender="codex:asker")
         code, out, _ = self.retire_cli(row, "--handled", "--json")
         self.assertEqual({"retired": 2}, out["outcomes"])
         self.assertEqual([], self.delivered, "retire must not create native receipts")
@@ -2142,7 +2145,8 @@ class SteerDaemonTests(unittest.TestCase):
     def test_steered_shows_only_in_history_and_never_in_actionable_or_stranded(self):
         self.allow()
         mid = self.steer_send()["id"]
-        ids = lambda view: [m["id"] for m in self.store.inbox("codex:receiver", view)["messages"]]
+        def ids(view):
+            return [m["id"] for m in self.store.inbox("codex:receiver", view)["messages"]]
         self.assertEqual([mid], ids("history"))
         self.assertEqual([], ids("actionable"))
         self.assertEqual([], ids("stranded"))

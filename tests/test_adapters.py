@@ -266,16 +266,26 @@ class EntryPointTests(unittest.TestCase):
         self.assertEqual(0, proc.returncode, proc.stdout + proc.stderr)
         self.assertEqual([], json.loads(proc.stdout)["endpoints"])
 
-    def test_reserved_verbs_report_not_available_with_exit_2(self):
-        for verb in ("mcp", "doctor"):
-            proc = self.run_cli("--namespace", "chm", verb)
-            self.assertEqual(2, proc.returncode)
-            self.assertEqual("not-available", json.loads(proc.stdout)["error"]["code"])
+    def test_mcp_and_doctor_are_real_verbs_not_reserved(self):
+        self.assertFalse(hasattr(cli, "RESERVED"))
+        with tempfile.TemporaryDirectory() as home:
+            env = {**os.environ, "HOME": home, "CHM_STATE_DIR": home + "/state", "PYTHONPATH": str(ROOT / "src"),
+                   "CHM_CLAUDE_MANAGED_SETTINGS": home + "/none.json", "PATH": home + ":/usr/bin:/bin"}
+            env.pop("CLAUDE_CONFIG_DIR", None)
+            proc = subprocess.run([sys.executable, "-m", "cross_harness_messenger.cli", "doctor", "--json"],
+                                  env=env, capture_output=True, text=True, timeout=30)
+            self.assertIn("checks", json.loads(proc.stdout))
+            proc = subprocess.run([sys.executable, "-m", "cross_harness_messenger.cli", "mcp"], input="",
+                                  env=env, capture_output=True, text=True, timeout=30)
+            self.assertEqual((0, ""), (proc.returncode, proc.stdout))
 
     def test_the_cli_sets_umask_077_before_doing_anything(self):
         code = "import os,sys;from cross_harness_messenger import cli;os.umask(0);cli.main(['doctor']);print(oct(os.umask(0o077)))"
-        proc = subprocess.run([sys.executable, "-c", code], env={**os.environ, "PYTHONPATH": str(ROOT / "src")},
-                              capture_output=True, text=True, timeout=30)
+        with tempfile.TemporaryDirectory() as home:
+            env = {**os.environ, "HOME": home, "CHM_STATE_DIR": home + "/state", "PYTHONPATH": str(ROOT / "src"),
+                   "CHM_CLAUDE_MANAGED_SETTINGS": home + "/none.json", "PATH": home + ":/usr/bin:/bin"}
+            env.pop("CLAUDE_CONFIG_DIR", None)
+            proc = subprocess.run([sys.executable, "-c", code], env=env, capture_output=True, text=True, timeout=30)
         self.assertEqual("0o77", proc.stdout.strip().splitlines()[-1], proc.stdout + proc.stderr)
 
     def test_a_bad_fallback_or_namespace_is_a_json_error_not_a_traceback(self):

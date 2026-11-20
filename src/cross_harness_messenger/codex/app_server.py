@@ -8,9 +8,6 @@ importing this module or running ``capabilities`` never calls them.
 
 from __future__ import annotations
 
-import argparse
-import datetime as dt
-import hashlib
 import json
 import os
 import queue
@@ -20,7 +17,6 @@ import shutil
 import signal
 import subprocess
 import sys
-import tempfile
 import threading
 import time
 from dataclasses import dataclass

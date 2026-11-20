@@ -1,0 +1,250 @@
+"""`chm doctor`: read-only checks of everything the bridge depends on.
+
+It never writes to Claude or Codex configuration, never starts or stops a
+daemon and never sends a message. The one write is a throwaway probe file inside
+an already existing state directory, to prove the directory is writable.
+
+Statuses: ok, warn (works, but look at it), fail (the bridge will not work).
+The exit code is 1 when any check fails and 0 otherwise.
+"""
+from __future__ import annotations
+
+import json
+import os
+import re
+import shutil
+import sqlite3
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Sequence, Tuple
+
+from . import namespace as ns
+
+PYTHON_MIN = (3, 9)
+CLAUDE_BASELINE = (2, 1, 325)
+CODEX_BASELINE = (0, 167, 0)
+DEFAULT_TIMEOUT = 5.0
+
+_VERSION = re.compile(r"(?<!\d)(\d+)\.(\d+)\.(\d+)")
+_INBOUND_VALUES = ("accept", "hold", "refuse")
+
+
+def _fmt(version: Sequence[int]) -> str:
+    return ".".join(str(part) for part in version)
+
+
+def _check(check_id: str, status: str, summary: str, fix: Optional[str] = None, **extra: Any) -> Dict[str, Any]:
+    item: Dict[str, Any] = {"id": check_id, "status": status, "summary": summary}
+    if fix:
+        item["fix"] = fix
+    item.update(extra)
+    return item
+
+
+def check_python() -> Dict[str, Any]:
+    found = sys.version_info[:3]
+    if tuple(found[:2]) < PYTHON_MIN:
+        return _check("python", "fail", f"Python {_fmt(found)} is older than {_fmt(PYTHON_MIN)}",
+                      f"run chm with Python {_fmt(PYTHON_MIN)} or newer", version=_fmt(found))
+    return _check("python", "ok", f"Python {_fmt(found)} (needs {_fmt(PYTHON_MIN)} or newer)", version=_fmt(found))
+
+
+def _probe_version(name: str, executable: str, timeout: float) -> Tuple[Optional[Tuple[int, int, int]], str]:
+    """Run `<executable> --version`. Returns (version, problem); exactly one is set."""
+    try:
+        proc = subprocess.run([executable, "--version"], capture_output=True, text=True, timeout=timeout)
+    except subprocess.TimeoutExpired:
+        return None, f"`{name} --version` did not answer within {timeout:g}s"
+    except OSError as exc:
+        return None, f"`{name} --version` could not run: {exc}"
+    match = _VERSION.search(f"{proc.stdout}\n{proc.stderr}")
+    if not match:
+        return None, f"`{name} --version` printed no version (exit {proc.returncode})"
+    return (int(match.group(1)), int(match.group(2)), int(match.group(3))), ""
+
+
+def check_tool(name: str, baseline: Tuple[int, int, int], override: Optional[str], timeout: float) -> Dict[str, Any]:
+    check_id = name
+    path = override or shutil.which(name)
+    if not path:
+        return _check(check_id, "warn", f"{name} not found on PATH (verified against {_fmt(baseline)})",
+                      f"install {name} {_fmt(baseline)} or newer, or skip this side of the bridge",
+                      baseline=_fmt(baseline))
+    version, problem = _probe_version(name, path, timeout)
+    if version is None:
+        return _check(check_id, "warn", problem,
+                      f"run `{name} --version` yourself; raise the probe limit with --timeout SECONDS or CHM_DOCTOR_TIMEOUT",
+                      path=path, baseline=_fmt(baseline))
+    if version < baseline:
+        return _check(check_id, "fail", f"{name} {_fmt(version)} is older than the pinned baseline {_fmt(baseline)}",
+                      f"upgrade {name} to {_fmt(baseline)} or newer", path=path, version=_fmt(version),
+                      baseline=_fmt(baseline))
+    if version == baseline:
+        return _check(check_id, "ok", f"{name} {_fmt(version)} matches the pinned baseline", path=path,
+                      version=_fmt(version), baseline=_fmt(baseline))
+    return _check(check_id, "ok", f"{name} {_fmt(version)} is newer than the verified baseline {_fmt(baseline)}; "
+                  "the wire protocol is version-pinned, so re-check after upgrades", path=path,
+                  version=_fmt(version), baseline=_fmt(baseline))
+
+
+def check_state_dir(root: Path) -> Dict[str, Any]:
+    if root.exists():
+        if not root.is_dir():
+            return _check("state_dir", "fail", f"{root} exists but is not a directory",
+                          "move it away or set CHM_STATE_DIR", path=str(root))
+        try:
+            with tempfile.NamedTemporaryFile(dir=str(root), prefix=".doctor-"):
+                pass
+        except OSError as exc:
+            return _check("state_dir", "fail", f"{root} is not writable ({exc.strerror or exc})",
+                          "fix its permissions, or point CHM_STATE_DIR at a writable directory", path=str(root))
+        return _check("state_dir", "ok", f"{root} is writable", path=str(root))
+    parent = root
+    while not parent.exists() and parent != parent.parent:
+        parent = parent.parent
+    if os.access(str(parent), os.W_OK | os.X_OK):
+        return _check("state_dir", "ok", f"{root} does not exist yet; it will be created", path=str(root))
+    return _check("state_dir", "fail", f"{root} cannot be created: {parent} is not writable",
+                  "point CHM_STATE_DIR at a writable directory", path=str(root))
+
+
+def check_daemon(root: Path) -> Dict[str, Any]:
+    from . import native_bridge
+    ledger = root / "ledger.sqlite3"
+    if not ledger.is_file():
+        return _check("daemon", "ok", "no bridge daemon is running (no ledger yet); `chm enable` starts one",
+                      running=0)
+    try:
+        db = sqlite3.connect(f"file:{ledger}?mode=ro", uri=True, timeout=2)
+        try:
+            rows = db.execute("SELECT actor, pid, started FROM endpoints").fetchall()
+        finally:
+            db.close()
+    except sqlite3.Error as exc:
+        return _check("daemon", "warn", f"could not read the ledger ({exc})",
+                      "check the state directory permissions", running=0)
+    live = []
+    for actor, pid, started in rows:
+        try:
+            alive = isinstance(pid, int) and pid > 1 and native_bridge.start_identity(pid) == started
+        except (OSError, subprocess.TimeoutExpired):
+            alive = False
+        if alive:
+            live.append(actor)
+    if not live:
+        return _check("daemon", "ok", "no bridge daemon is running for this user; `chm enable` starts one",
+                      running=0)
+    return _check("daemon", "ok", f"{len(live)} bridge daemon(s) running for this user", running=len(live),
+                  actors=sorted(live))
+
+
+def _managed_settings_path() -> Path:
+    override = os.environ.get("CHM_CLAUDE_MANAGED_SETTINGS")
+    if override:
+        return Path(override)
+    if sys.platform == "darwin":
+        return Path("/Library/Application Support/ClaudeCode/managed-settings.json")
+    return Path("/etc/claude-code/managed-settings.json")
+
+
+def _user_settings_path() -> Path:
+    base = os.environ.get("CLAUDE_CONFIG_DIR") or str(Path.home() / ".claude")
+    return Path(base) / "settings.json"
+
+
+def _read_setting(path: Path) -> Tuple[Optional[str], str]:
+    """The crossSessionInbound value in one settings file, or (None, problem)."""
+    if not path.is_file():
+        return None, ""
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        return None, f"{path} could not be read ({exc})"
+    value = data.get("crossSessionInbound") if isinstance(data, dict) else None
+    if value is None:
+        return None, ""
+    if value not in _INBOUND_VALUES:
+        return None, f"{path} has crossSessionInbound={value!r}, which is not accept, hold or refuse"
+    return value, ""
+
+
+def check_inbound() -> Dict[str, Any]:
+    """Claude's crossSessionInbound: managed settings win over user settings."""
+    sources = [("managed", _managed_settings_path()), ("user", _user_settings_path())]
+    problems: List[str] = []
+    found: List[Tuple[str, Path, str]] = []
+    for label, path in sources:
+        value, problem = _read_setting(path)
+        if problem:
+            problems.append(problem)
+        if value is not None:
+            found.append((label, path, value))
+    if not found:
+        summary = ("crossSessionInbound is not set; Claude's default admission applies "
+                   "(a session in bypass mode holds messages from prompting senders)")
+        return _check("claude_inbound", "warn" if problems else "ok",
+                      summary + ("; " + "; ".join(problems) if problems else ""),
+                      "set crossSessionInbound to accept in your user settings if you want messages admitted without a prompt"
+                      if not problems else "fix the settings file named above",
+                      value=None, problems=problems)
+    label, path, value = found[0]
+    extra = {"value": value, "source": label, "path": str(path), "problems": problems}
+    if value == "accept":
+        return _check("claude_inbound", "ok", f"crossSessionInbound=accept ({label} settings)", **extra)
+    if label == "managed":
+        fix = (f"managed settings ({path}) override user settings and set {value}; "
+               "ask whoever manages this machine to set crossSessionInbound to accept")
+    else:
+        fix = f'set "crossSessionInbound": "accept" in {path}'
+    if value == "hold":
+        return _check("claude_inbound", "warn",
+                      "crossSessionInbound=hold: incoming bridge messages wait for an approval prompt, "
+                      "then are dropped after 5 minutes", fix, **extra)
+    return _check("claude_inbound", "fail",
+                  "crossSessionInbound=refuse: Claude rejects every incoming bridge message", fix, **extra)
+
+
+def run_checks(timeout: float = DEFAULT_TIMEOUT, root: Optional[Path] = None) -> Dict[str, Any]:
+    state_root = root or ns.current().state_root()
+    checks = [
+        check_python(),
+        check_tool("claude", CLAUDE_BASELINE, os.environ.get("CHM_CLAUDE_BIN") or None, timeout),
+        check_tool("codex", CODEX_BASELINE, ns.env_get("CODEX_BIN") or None, timeout),
+        check_state_dir(state_root),
+        check_daemon(state_root),
+        check_inbound(),
+    ]
+    return {"ok": not any(c["status"] == "fail" for c in checks), "checks": checks}
+
+
+def render(report: Dict[str, Any]) -> str:
+    lines = []
+    for item in report["checks"]:
+        lines.append(f"[{item['status']:<4}] {item['id']}: {item['summary']}")
+        if item.get("fix"):
+            lines.append(f"       fix: {item['fix']}")
+    failed = sum(1 for c in report["checks"] if c["status"] == "fail")
+    warned = sum(1 for c in report["checks"] if c["status"] == "warn")
+    lines.append(f"{'OK' if report['ok'] else 'NOT OK'}: {failed} failed, {warned} warning(s)")
+    return "\n".join(lines)
+
+
+def main(argv: Sequence[str], root: Optional[Path] = None) -> int:
+    import argparse
+    parser = argparse.ArgumentParser(prog="chm doctor", description=__doc__.split("\n\n")[0])
+    parser.add_argument("--json", action="store_true", help="print the report as JSON")
+    default = os.environ.get("CHM_DOCTOR_TIMEOUT")
+    try:
+        default_timeout = float(default) if default else DEFAULT_TIMEOUT
+    except ValueError:
+        default_timeout = DEFAULT_TIMEOUT
+    parser.add_argument("--timeout", type=float, default=default_timeout, metavar="SECONDS",
+                        help=f"limit for each --version probe (default {DEFAULT_TIMEOUT:g}, or CHM_DOCTOR_TIMEOUT)")
+    args = parser.parse_args(list(argv))
+    if args.timeout <= 0:
+        parser.error("--timeout must be positive")
+    report = run_checks(args.timeout, root)
+    print(json.dumps(report, ensure_ascii=False) if args.json else render(report))
+    return 0 if report["ok"] else 1

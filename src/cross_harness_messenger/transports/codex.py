@@ -9,7 +9,6 @@ thread/resume or any queue method. Evidence: steer-p0.md and steer-p0b.md.
 """
 from __future__ import annotations
 
-import os
 import re
 from typing import Any, Callable
 
