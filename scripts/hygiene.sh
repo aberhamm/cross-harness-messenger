@@ -6,7 +6,6 @@ set -u
 cd "$(dirname "$0")/.."
 SELF="scripts/hygiene.sh"
 ALLOW="scripts/hygiene.allow"
-AUTHOR="${HYGIENE_AUTHOR_EMAIL:-$(git config user.email 2>/dev/null || true)}"
 
 # name|ERE
 PATTERNS=(
@@ -18,10 +17,17 @@ PATTERNS=(
 )
 
 fail=0
-tmp="$(mktemp)"; trap 'rm -f "$tmp" "$tmp.f"' EXIT
+tmp="$(mktemp)"; trap 'rm -f "$tmp" "$tmp.f" "$tmp.a"' EXIT
 
-filter() {  # drop the author email, the allow-list, and nothing else
-  if [ -n "$AUTHOR" ]; then grep -vF "$AUTHOR" || true; else cat; fi |
+# Commit metadata is public: tolerate the emails of the commits' own authors and
+# committers (and HYGIENE_AUTHOR_EMAIL / git config user.email when set). CI has no
+# git identity, so the history supplies them. Any other email still fails.
+{ git log --all --format='%ae%n%ce' 2>/dev/null
+  printf '%s\n' "${HYGIENE_AUTHOR_EMAIL:-}" "$(git config user.email 2>/dev/null || true)"; } |
+  grep -v '^$' | sort -u > "$tmp.a" || true
+
+filter() {  # drop the author emails, the allow-list, and nothing else
+  if [ -s "$tmp.a" ]; then grep -vFf "$tmp.a" || true; else cat; fi |
     { if [ -f "$ALLOW" ]; then grep -vEf "$ALLOW" || true; else cat; fi; }
 }
 

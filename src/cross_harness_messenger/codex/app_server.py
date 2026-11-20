@@ -183,13 +183,37 @@ def _platform_candidates(extra: Sequence[str] = ()) -> list[str]:
     return candidates
 
 
+DEFAULT_PROBE_TIMEOUT = 5.0
+
+
+def probe_timeout(environ: Mapping[str, str] | None = None) -> float:
+    """Seconds to wait for `codex --version`: CHM_CODEX_PROBE_TIMEOUT, else 5.
+
+    A missing, unparseable or non-positive value falls back to the default
+    (a bad setting must not break discovery).
+    """
+    raw = ns.env_get("CODEX_PROBE_TIMEOUT", None, environ)
+    try:
+        value = float(raw) if raw else DEFAULT_PROBE_TIMEOUT
+    except ValueError:
+        return DEFAULT_PROBE_TIMEOUT
+    return value if value > 0 and value == value and value != float("inf") else DEFAULT_PROBE_TIMEOUT
+
+
 def discover_runtime(
     override: str | None = None,
     *,
-    validation_timeout: float = 2.0,
+    validation_timeout: float | None = None,
     platform_candidates: Sequence[str] = (),
 ) -> Runtime:
-    """Discover override -> validated managed desktop current -> PATH -> platform."""
+    """Discover override -> validated managed desktop current -> PATH -> platform.
+
+    The `codex --version` probe waits validation_timeout seconds, else
+    CHM_CODEX_PROBE_TIMEOUT, else 5.
+    """
+
+    if validation_timeout is None:
+        validation_timeout = probe_timeout()
 
     if override:
         runtime = _validated_runtime(override, "configured-override", validation_timeout)
