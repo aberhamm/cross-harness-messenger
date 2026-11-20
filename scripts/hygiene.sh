@@ -17,7 +17,7 @@ PATTERNS=(
 )
 
 fail=0
-tmp="$(mktemp)"; trap 'rm -f "$tmp" "$tmp.f" "$tmp.a"' EXIT
+tmp="$(mktemp)"; trap 'rm -f "$tmp" "$tmp.f" "$tmp.a" "$tmp.fail"' EXIT
 
 # Commit metadata is public: tolerate the emails of the commits' own authors and
 # committers (and HYGIENE_AUTHOR_EMAIL / git config user.email when set). CI has no
@@ -38,7 +38,7 @@ scan() {  # $1=label, reads candidate lines on stdin
     name="${entry%%|*}"; re="${entry#*|}"
     grep -E -e "$re" "$tmp.f" | filter > "$tmp" || true
     if [ -s "$tmp" ]; then
-      echo "HYGIENE FAIL [$label] $name:"; head -20 "$tmp"; fail=1
+      echo "HYGIENE FAIL [$label] $name:"; head -20 "$tmp"; : > "$tmp.fail"  # scan runs in a pipeline subshell: a file, not a variable
     fi
   done
 }
@@ -51,5 +51,6 @@ git ls-files -z | grep -zv -e "^$SELF$" -e "^scripts/hygiene.allow$" |
 { git log --all --format='COMMIT %H%n%an <%ae>%n%B' ;
   git log --all -p --format= -- . ":(exclude)$SELF" ":(exclude)scripts/hygiene.allow" ; } | scan history
 
+[ -e "$tmp.fail" ] && fail=1
 if [ "$fail" -eq 0 ]; then echo "hygiene: clean (tree + history)"; fi
 exit "$fail"
