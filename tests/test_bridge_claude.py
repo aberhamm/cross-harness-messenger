@@ -1,7 +1,6 @@
 #!/usr/bin/env python3
 """Isolated native socket/process fixtures; never inspect existing user sessions."""
 import hashlib
-import importlib.util
 import json
 import os
 from pathlib import Path
@@ -15,19 +14,18 @@ import unittest
 import uuid
 from unittest.mock import patch
 
-MODULE = Path(__file__).resolve().parents[1] / 'src/cross_harness_messenger/transports/claude.py'
-spec = importlib.util.spec_from_file_location('bridge_claude', MODULE)
-bc = importlib.util.module_from_spec(spec)
-spec.loader.exec_module(bc)
+SRC = Path(__file__).resolve().parents[1] / 'src'
+sys.path.insert(0, str(SRC))
+from cross_harness_messenger.transports import claude as bc
 
 
 class ClaudeTransportTests(unittest.TestCase):
     def setUp(self):
         base = '/private/tmp' if sys.platform == 'darwin' else '/tmp'
-        self.tmp = tempfile.TemporaryDirectory(prefix='cctrl-claude-', dir=base)
+        self.tmp = tempfile.TemporaryDirectory(prefix='chm-claude-', dir=base)
         self.root = Path(self.tmp.name)
         self.received = queue.Queue()
-        self.endpoint = bc.ClaudeEndpoint('cctrl-test', 'cctrl-bridge-test',
+        self.endpoint = bc.ClaudeEndpoint('chm-test', 'chm-bridge-test',
                                          lambda frame, sender: self.received.put((frame, sender)),
                                          config_dir=self.root / 'config', socket_dir=self.root / 's')
         self.endpoint.open()
@@ -86,7 +84,7 @@ class ClaudeTransportTests(unittest.TestCase):
         self.assertEqual(result['status'], 'submitted')
         frame, sender = self.received.get(timeout=2)
         self.assertEqual(frame['msg_id'], result['msg_id'])
-        self.assertEqual(frame['session_id'], 'cctrl-bridge-test')
+        self.assertEqual(frame['session_id'], 'chm-bridge-test')
         self.assertEqual(sender['pid'], os.getpid())
         self.assertEqual(sender['uid'], os.getuid())
         self.assertTrue(sender['verified'])
@@ -118,7 +116,7 @@ class ClaudeTransportTests(unittest.TestCase):
         frame, sender = self.received.get(timeout=2)
         self.assertEqual(frame['type'], 'control')
         self.assertEqual(frame['orig_msg_id'], original)
-        self.assertEqual(sender['session_id'], 'cctrl-bridge-test')
+        self.assertEqual(sender['session_id'], 'chm-bridge-test')
 
     def test_unknown_control_rejected_without_consumer_call(self):
         self.raw_send([{'type': 'auth', 'token': self.endpoint._token},
@@ -180,12 +178,12 @@ class ClaudeTransportTests(unittest.TestCase):
 
     def test_existing_record_is_not_overwritten_and_own_partial_start_is_cleaned(self):
         # A second endpoint in this real process must not take over its registry.
-        other = bc.ClaudeEndpoint('cctrl-other', 'cctrl-bridge-other', lambda *_: None,
+        other = bc.ClaudeEndpoint('chm-other', 'chm-bridge-other', lambda *_: None,
                                  config_dir=self.root / 'config', socket_dir=self.root / 'other')
         with self.assertRaises(FileExistsError):
             other.open()
         self.assertFalse(Path(other.socket_path).exists())
-        self.assertEqual(self.own_target()['name'], 'cctrl-test')
+        self.assertEqual(self.own_target()['name'], 'chm-test')
 
     def test_cleanup_preserves_replaced_resource_and_retains_ownership(self):
         path = self.root / 'config' / 'sessions' / f'{os.getpid()}.json'
@@ -214,20 +212,19 @@ class ClaudeTransportTests(unittest.TestCase):
 
     def test_live_second_process_bidirectional_native_messages_and_receipts(self):
         script = r'''
-import importlib.util,json,sys,time
-from pathlib import Path
-spec=importlib.util.spec_from_file_location('fixture_transport',sys.argv[1])
-bc=importlib.util.module_from_spec(spec);spec.loader.exec_module(bc)
+import json,sys,time
+sys.path.insert(0,sys.argv[1])
+from cross_harness_messenger.transports import claude as bc
 def received(frame,sender):
     if frame['type']=='user':
         endpoint.send_control(sender,'peer_message_status',status='held',orig_msg_id=frame['msg_id'])
         endpoint.send(sender,'child reply')
-endpoint=bc.ClaudeEndpoint('cctrl-child','cctrl-bridge-child',received,config_dir=sys.argv[2],socket_dir=sys.argv[3]).open()
+endpoint=bc.ClaudeEndpoint('chm-child','chm-bridge-child',received,config_dir=sys.argv[2],socket_dir=sys.argv[3]).open()
 print(json.dumps({'pid':endpoint.pid}),flush=True)
 try: sys.stdin.readline()
 finally: endpoint.close()
 '''
-        child = subprocess.Popen([sys.executable, '-u', '-c', script, str(MODULE),
+        child = subprocess.Popen([sys.executable, '-u', '-c', script, str(SRC),
                                   str(self.root / 'config'), str(self.root / 's')],
                                  stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                                  stderr=subprocess.PIPE, text=True)

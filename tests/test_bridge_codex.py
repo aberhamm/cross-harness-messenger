@@ -579,7 +579,7 @@ class ProxyBoundaryTests(unittest.TestCase):
             executable.write_text(PROXY)
             executable.chmod(0o700)
             log = root / "calls.jsonl"
-            env = {"CCTRL_CODEX_APP_SERVER_TRANSPORT": "jsonl",
+            env = {"CHM_CODEX_APP_SERVER_TRANSPORT": "jsonl",
                    "BRIDGE_FIXTURE_LOG": str(log)}
             with patch.dict(os.environ, env):
                 with AppServerClient(Runtime(str(executable), "fixture", "0.167.0"),
@@ -596,8 +596,8 @@ class ProxyBoundaryTests(unittest.TestCase):
                 executable.write_text(PROXY)
                 executable.chmod(0o700)
                 log = root / "calls.jsonl"
-                env = {"CCTRL_CODEX_APP_SERVER_SOCKET": "/fixture/no-live-socket",
-                       "CCTRL_CODEX_APP_SERVER_TRANSPORT": "jsonl",
+                env = {"CHM_CODEX_APP_SERVER_SOCKET": "/fixture/no-live-socket",
+                       "CHM_CODEX_APP_SERVER_TRANSPORT": "jsonl",
                        "BRIDGE_FIXTURE_LOG": str(log), "BRIDGE_FIXTURE_MODE": mode}
                 with patch.dict(os.environ, env):
                     result = bridge_codex.enqueue("thread", "hello", "attempt",

@@ -1,4 +1,4 @@
-"""Version-pinned Claude JSONL peer transport for the cctrl bridge daemon.
+"""Version-pinned Claude JSONL peer transport for the bridge daemon.
 
 The listener and all sends belong to this process: Claude binds reverse receipts
 to the connecting OS PID. Transfer acceptance is never a read/handling ACK.
@@ -21,6 +21,8 @@ import threading
 import time
 from urllib.parse import quote, unquote
 import uuid
+
+from .. import namespace as ns
 
 MAX_FRAME = 1024 * 1024
 MAX_RECORD = 256 * 1024
@@ -201,10 +203,10 @@ def parse_frame(value):
 
 class ClaudeEndpoint:
     def __init__(self, name, session_id, callback, *, config_dir=None, socket_dir=None):
-        if not isinstance(name, str) or not name.startswith('cctrl-') or any(ord(c) < 32 for c in name):
-            raise ValueError('Bridge name must honestly identify cctrl')
-        if not isinstance(session_id, str) or not session_id.startswith('cctrl-bridge-'):
-            raise ValueError('Use a bridge-specific cctrl-bridge- session identity')
+        if not ns.is_endpoint_name(name) or any(ord(c) < 32 for c in name):
+            raise ValueError('Bridge name must honestly identify the bridge (chm- or cctrl- prefix)')
+        if not ns.is_registry_session(session_id):
+            raise ValueError('Use a bridge-specific chm-bridge- (or cctrl-bridge-) session identity')
         self.name, self.session_id, self.callback = name, session_id, callback
         self.config_dir = config_path(config_dir).absolute()
         location = Path(socket_dir or f'/tmp/cc-socks-{os.getuid()}').absolute()
@@ -275,7 +277,7 @@ class ClaudeEndpoint:
                            'messagingSocketPath': self.socket_path, 'status': 'idle',
                            'peerProtocol': 1, 'peerFeatures': []}
             self._publish(directory / f'{self.pid}.json', self.record)
-            self._thread = threading.Thread(target=self._serve, name='cctrl-claude-inbox', daemon=True)
+            self._thread = threading.Thread(target=self._serve, name='chm-claude-inbox', daemon=True)
             self._thread.start()
             return self
         except BaseException:

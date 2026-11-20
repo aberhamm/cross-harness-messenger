@@ -49,7 +49,7 @@ class ProxyIntegrationTests(unittest.TestCase):
     def run_client(self, mode='success'):
         with tempfile.TemporaryDirectory() as td:
             proxy=Path(td)/'codex'; proxy.write_text(PROXY); proxy.chmod(0o700)
-            with patch.dict(os.environ, {'CCTRL_CODEX_APP_SERVER_TRANSPORT':'websocket', 'WS_TEST_MODE':mode}):
+            with patch.dict(os.environ, {'CHM_CODEX_APP_SERVER_TRANSPORT':'websocket', 'WS_TEST_MODE':mode}):
                 client=adapter.AppServerClient(adapter.Runtime(str(proxy),'fixture','0.153.4'),
                     socket_path='/fixture/no-live-socket',
                     timeouts=adapter.Timeouts(connect=.5,handshake=.25 if mode == 'silent' else 1,request=.5,inactivity=.5,terminate=.1))
@@ -63,7 +63,7 @@ class ProxyIntegrationTests(unittest.TestCase):
                 return result
 
     def test_send_codec_errors_are_normalized(self):
-        with patch.dict(os.environ, {'CCTRL_CODEX_APP_SERVER_TRANSPORT':'websocket'}):
+        with patch.dict(os.environ, {'CHM_CODEX_APP_SERVER_TRANSPORT':'websocket'}):
             client=adapter.AppServerClient(adapter.Runtime('/unused','fixture','0.153.4'))
         for error, code in [(adapter.ProtocolError('too large'), adapter.EXIT_PROTOCOL),
                             (TimeoutError('deadline'), adapter.EXIT_HANDSHAKE),

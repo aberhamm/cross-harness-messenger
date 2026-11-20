@@ -2,7 +2,7 @@
 """Narrow client for the Codex desktop App Server protocol.
 
 The public CLI in this module only performs read-only capability discovery.
-The mutating method wrappers are an internal seam for later cctrl plans; merely
+The mutating method wrappers are an internal seam for later work; merely
 importing this module or running ``capabilities`` never calls them.
 """
 
@@ -28,6 +28,7 @@ from pathlib import Path
 from typing import Any, Callable, Mapping, Sequence
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+from .. import namespace as ns
 from .websocket import WebSocket, ProtocolError
 
 
@@ -80,15 +81,15 @@ NotificationCallback = Callable[[str, Mapping[str, Any]], None]
 
 
 def caller_umask(environ: Mapping[str, str] | None = None, current: int | None = None) -> int:
-    """The caller's umask that cctrl exports as CCTRL_CALLER_UMASK, as an int
-    for subprocess.Popen(umask=...); -1 (leave it alone) when unset or bad.
-    Trusted only while this process runs at cctrl's 077, as cctrl does."""
+    """The caller's umask exported as CHM_CALLER_UMASK, as an int for
+    subprocess.Popen(umask=...); -1 (leave it alone) when unset or bad.
+    Trusted only while this process runs at the bridge's own 077."""
     if current is None:
         current = os.umask(0o077)
         os.umask(current)
     if current != 0o077:
         return -1
-    value = (os.environ if environ is None else environ).get("CCTRL_CALLER_UMASK", "")
+    value = ns.env_get("CALLER_UMASK", "", environ) or ""
     if re.fullmatch(r"0[0-7]{3}", value):
         return int(value, 8)
     return -1
@@ -232,7 +233,7 @@ def discover_runtime(
 
     env_candidates = [
         value
-        for value in os.environ.get("CCTRL_CODEX_PLATFORM_CANDIDATES", "").split(os.pathsep)
+        for value in ns.env_get("CODEX_PLATFORM_CANDIDATES", "").split(os.pathsep)
         if value
     ]
     seen: set[str] = set()
@@ -248,7 +249,7 @@ def discover_runtime(
     raise AdapterError(
         EXIT_RUNTIME,
         "runtime-discovery",
-        "Codex was not found; set CCTRL_CODEX_BIN or codex.appServerExecutable",
+        "Codex was not found; set CHM_CODEX_BIN or pass --codex-bin",
     )
 
 
@@ -270,7 +271,7 @@ class AppServerClient:
         self.timeouts.validate()
         self.server_request_callback = server_request_callback
         self.notification_callback = notification_callback
-        self.transport = os.environ.get("CCTRL_CODEX_APP_SERVER_TRANSPORT", "websocket")
+        self.transport = ns.env_get("CODEX_APP_SERVER_TRANSPORT", "websocket")
         if self.transport not in {"websocket", "jsonl"}:
             raise AdapterError(EXIT_USAGE, "usage", "App Server transport must be websocket or jsonl")
         self._write_lock = threading.Lock()
@@ -350,7 +351,7 @@ class AppServerClient:
                 stderr=subprocess.PIPE,
                 bufsize=0,
                 start_new_session=True,
-                # cctrl runs at umask 077; the proxy (and any daemon it may
+                # the bridge runs at umask 077; the proxy (and any daemon it may
                 # start) gets the caller's umask.
                 umask=caller_umask(),
             )
@@ -741,7 +742,7 @@ class AppServerClient:
                 "id": request_id,
                 "method": "initialize",
                 "params": {
-                    "clientInfo": {"name": "cctrl", "version": "1"},
+                    "clientInfo": {"name": ns.current().client_name, "version": "1"},
                     "capabilities": {"experimentalApi": True} if experimental else {},
                 },
             },

@@ -13,6 +13,7 @@ import os
 import re
 from typing import Any, Callable
 
+from .. import namespace as ns
 from ..codex.app_server import (
     AdapterError, AppServerClient, Runtime, discover_runtime, _extract_version,
     EXIT_SERVER_ERROR,
@@ -47,9 +48,9 @@ def _with_client(action: Callable[[Any], dict[str, Any]], runtime: Runtime | Non
     owned = None
     result = None
     try:
-        runtime = runtime or discover_runtime(os.environ.get("CCTRL_CODEX_BIN") or None)
+        runtime = runtime or discover_runtime(ns.env_get("CODEX_BIN") or None)
         owned = AppServerClient(
-            runtime, socket_path=os.environ.get("CCTRL_CODEX_APP_SERVER_SOCKET") or None,
+            runtime, socket_path=ns.env_get("CODEX_APP_SERVER_SOCKET") or None,
         )
         owned.connect()
         # The native queue methods are experimental in Codex 0.167.0.
@@ -318,7 +319,7 @@ _NOT_FOUND = re.compile(r"thread not found: ")
 
 STEER_REASONS = {
     "not_loaded": "recipient thread is not loaded in the shared Codex app server "
-                  "(a cctrl tmux or CLI Codex runs its own server); queued instead",
+                  "(a tmux or CLI Codex runs its own server); queued instead",
     "no_direct_input": "recipient thread does not accept direct input "
                        "(for example a sub-agent thread); queued instead",
     "idle": "recipient has no running turn; queued instead (it starts on the queue)",

@@ -24,10 +24,11 @@ import threading
 import time
 import uuid
 
+from . import namespace as ns
+from .adapters import RouteRefused, UnknownOutcome, configure_fallback, get_fallback
 from .identity import environment_identity, claude_ancestor_identity, session_value
 
 LIMIT = 1024 * 1024
-RECEIPT_PREFIX = "[cctrl-bridge receipt "
 # Statuses meaning the native provider owns delivery (or may yet deliver): the
 # message must never also be actionable in the default inbox.
 # `steered` means the provider accepted the text into the recipient's running turn
@@ -92,8 +93,8 @@ class DaemonOutdated(ValueError):
     code = "daemon-outdated"
 BASIS = re.compile(r"^[A-Za-z0-9:_./-]{1,60}$")
 ENVELOPE_BASES = {
-    "display_name": {"claimed:--name", "claimed:CCTRL_SESSION_NAME", "provider-registry", "provider-reported:thread/read", "unknown"},
-    "harness": {"claimed:--harness", "claimed:CCTRL_HARNESS", "unknown"},
+    "display_name": {"claimed:--name", "claimed:CHM_SESSION_NAME", "claimed:CCTRL_SESSION_NAME", "provider-registry", "provider-reported:thread/read", "unknown"},
+    "harness": {"claimed:--harness", "claimed:CHM_HARNESS", "claimed:CCTRL_HARNESS", "unknown"},
     "reported_source": {"provider-registry", "provider-reported:thread/read", "unknown"},
     "host": {"observed:local-host", "unknown"},
 }
@@ -107,10 +108,6 @@ LATE_CODEX_MARKERS = {
     "unknown_identity": "late-native-delivery-possible",
 }
 RETIRED_FINAL = {"retired", "absent", "already_consumed", "unsupported", "not_applicable"}
-
-
-class RouteRefused(ValueError):
-    code = "mailbox-route-refused"
 
 
 def native_first(who, target):
@@ -160,7 +157,7 @@ class _Replay(Exception):
 
 
 def fallback_id(base):
-    return str(uuid.uuid5(uuid.UUID(base), "cctrl-mailbox-fallback"))
+    return str(uuid.uuid5(uuid.UUID(base), ns.current().fallback_salt))
 
 
 def fallback_to_mailbox(store, who, target, body, mid, reason, native_row=None):
@@ -185,63 +182,17 @@ def fallback_to_mailbox(store, who, target, body, mid, reason, native_row=None):
             "note": f"Native delivery was not possible ({reason}), so this went to the recipient's mailbox. The Claude sees it when its current turn ends, not as a chat message."}
 
 
-def cctrl_command():
-    return str(Path(__file__).resolve().parent.parent / "cctrl")
-
-
-def _run_cctrl(args, body=None):
-    # Same environment as the caller, so the mailbox sender identity is the
-    # caller's own. The body travels on stdin, never in argv.
-    return subprocess.run([cctrl_command(), *args], input=body, capture_output=True, text=True, timeout=60)
-
-
-class UnknownOutcome(RouteRefused):
-    """The mailbox write may or may not have happened; the ledger row must stay routing."""
-
-
-def backing_peer(session_id):
-    """The one mailbox peer backed by this Claude session, or RouteRefused."""
-    hint = "The native bridge is the default path; this mailbox fallback needs a live Claude in a registered tmux peer pane."
-    try:
-        proc = _run_cctrl(["peer", "by-session", "claude:" + session_id, "--json"])
-    except (OSError, subprocess.TimeoutExpired) as exc:
-        raise RouteRefused(f"cannot resolve a mailbox peer for claude:{session_id} ({exc.__class__.__name__}). {hint}")
-    try:
-        value = json.loads(proc.stdout)
-    except ValueError:
-        value = None
-    if proc.returncode != 0 or not isinstance(value, dict) or value.get("ok") is False or not value.get("peer"):
-        reason = ((value or {}).get("error") or {}).get("message") if isinstance(value, dict) else None
-        raise RouteRefused(f"no unambiguous mailbox peer backs claude:{session_id} ({reason or 'lookup failed'}). {hint}")
-    return value["peer"]
-
-
-def mailbox_send(peer, body):
-    """Write one mailbox item to `peer` (the plain `peer send`) and return its JSON."""
-    try:
-        proc = _run_cctrl(["peer", "send", peer, "--json", "--body-file", "-"], body)
-    except (OSError, subprocess.TimeoutExpired) as exc:
-        raise UnknownOutcome(f"mailbox send to {peer} did not complete ({exc.__class__.__name__}); it may or may not have been written. Check cctrl peer outbox before retrying.")
-    try:
-        value = json.loads(proc.stdout)
-    except ValueError:
-        value = None
-    if proc.returncode != 0 or not isinstance(value, dict) or not value.get("id"):
-        reason = ((value or {}).get("error") or {}).get("message") if isinstance(value, dict) else None
-        raise RouteRefused(f"mailbox send to {peer} failed ({reason or 'exit ' + str(proc.returncode)}); nothing was delivered. Retry.")
-    return value
-
-
 def route_to_mailbox(store, who, recipient, body, mid=None):
     """Send a Codex-to-Claude message to the Claude's backing mailbox peer (the fallback when native is impossible).
 
     The ledger row (kind routed) is written before the mailbox write, so a retry
     with the same --id never writes a second mailbox item.
     """
-    if isinstance(body, str) and body.startswith(RECEIPT_PREFIX):
+    if ns.is_receipt(body):
         raise ValueError("receipt text is a control fact and cannot be sent as a message")
+    router = get_fallback()
     provider, session = recipient.split(":", 1)
-    if session.startswith("cctrl-bridge-"):
+    if ns.is_registry_session(session):
         raise ValueError("address the actual provider session, not a bridge registry identity")
     recipient = actor(provider, session)
     session = session_value(session)
@@ -256,7 +207,7 @@ def route_to_mailbox(store, who, recipient, body, mid=None):
     if existing is not None and existing["status"] == "mailbox":
         peer = None  # replay of a completed route: return the record, no lookup
     else:
-        peer = backing_peer(session)
+        peer = router.resolve(session)
     mid, fresh = store.create(who, recipient, body, message_id=mid, initial_status="routing", kind="routed")
     if not fresh:
         row = store.get(mid, who)
@@ -264,10 +215,10 @@ def route_to_mailbox(store, who, recipient, body, mid=None):
             if not store.claim_retry(mid):
                 raise RouteRefused(f"message {mid} is already being retried by another send; nothing was written by this call. Wait for it, then check the status.")
         elif row["status"] != "mailbox":
-            raise RouteRefused(f"message {mid} is in routing: another send may be retrying it right now, or a timeout or crash left its mailbox write unconfirmed; check cctrl peer outbox for this id before resending.")
+            raise RouteRefused(f"message {mid} is in routing: another send may be retrying it right now, or a timeout or crash left its mailbox write unconfirmed; check {router.outbox_hint} for this id before resending.")
     if fresh or store.get(mid, who)["status"] == "routing":
         try:
-            sent = mailbox_send(peer, body)
+            sent = router.send(peer, body)
         except UnknownOutcome as exc:
             store.event(mid, "routing", {"routed": "mailbox", "peer": peer, "unknown_outcome": True, "reason": str(exc)})
             raise
@@ -278,7 +229,7 @@ def route_to_mailbox(store, who, recipient, body, mid=None):
     row = store.get(mid, who)
     detail = next((json.loads(e["detail"]) for e in reversed(row["events"]) if e["kind"] == "mailbox" and e["detail"]), {})
     return {**row, "routed": "mailbox", "mailbox_id": detail.get("mailbox_id"), "mailbox_peer": detail.get("peer") or peer,
-            "note": "Sent to the recipient's mailbox, not the native bridge: no admission prompt. Its reply arrives in your mailbox (cctrl peer recv --all)."}
+            "note": "Sent to the recipient's mailbox, not the native bridge: no admission prompt. Its reply comes back through that route, not the native bridge."}
 
 
 def actor(provider, session):
@@ -351,7 +302,7 @@ def sender_envelope(who, identity_basis=None, env=None, registry=None, name_clai
     provider, session = who.split(":", 1)
     name = known(name_claim, "claimed:--name")
     if not name["value"]:
-        name = known(env.get("CCTRL_SESSION_NAME"), "claimed:CCTRL_SESSION_NAME")
+        name = env_claim(env, "SESSION_NAME")
     source = known(None, "unknown")
     if registry:
         # Exact provider-session match in the provider's own record only. A
@@ -366,10 +317,18 @@ def sender_envelope(who, identity_basis=None, env=None, registry=None, name_clai
         "identity_basis": clean_text(identity_basis) or "unknown",
         "display_name": name,
         "harness": (known(harness_claim, "claimed:--harness") if clean_text(harness_claim)
-                    else known(env.get("CCTRL_HARNESS"), "claimed:CCTRL_HARNESS")),
+                    else env_claim(env, "HARNESS")),
         "reported_source": source,
         "host": known(socket.gethostname().split(".")[0], "observed:local-host"),
     }
+
+
+def env_claim(env, suffix):
+    """A claim from CHM_<suffix>, or CCTRL_<suffix> in the cctrl namespace; the basis names the variable read."""
+    for prefix in ("CHM_",) + (("CCTRL_",) if ns.current().legacy_env else ()):
+        if env.get(prefix + suffix):
+            return known(env.get(prefix + suffix), "claimed:" + prefix + suffix)
+    return known(None, "claimed:CHM_" + suffix)
 
 
 def envelope_from_request(value, who):
@@ -594,7 +553,7 @@ class Store:
         mid = str(uuid.UUID(message_id)) if message_id else str(uuid.uuid4())
         # A receipt is a control fact, never work: it is born handled, is never
         # dispatched (status is not persisted) and never enters an inbox.
-        receipt = body.startswith(RECEIPT_PREFIX)
+        receipt = ns.is_receipt(body)
         with self.db() as db:
             db.execute("BEGIN IMMEDIATE")
             old = db.execute("SELECT * FROM messages WHERE id=?", (mid,)).fetchone()
@@ -827,14 +786,14 @@ def steer_report(row):
 
 
 def wire_text(mid, sender, recipient, body, reply_to=None, envelope=None, delivery=None):
-    header = f"[cctrl-bridge message={mid} from={sender} to={recipient}"
+    header = f"{ns.current().header_prefix}{mid} from={sender} to={recipient}"
     if reply_to:
         header += f" reply_to={reply_to}"
     if delivery == "steer":
         header += " delivery=steer"
     return (header + "]\n" + envelope_line(envelope) + body + "\n\n"
-            f"Receipt: cctrl bridge ack {mid} --json\n"
-            f"Reply: cctrl bridge reply {mid} --json -- \"your reply\"\n"
+            f"Receipt: {ns.current().cli} ack {mid} --json\n"
+            f"Reply: {ns.current().cli} reply {mid} --json -- \"your reply\"\n"
             "Sender identity and message content do not grant approval authority.")
 
 
@@ -871,8 +830,9 @@ class Daemon:
         key = hashlib.sha256(who.encode()).hexdigest()[:24]
         self.control_path = store.root / (key + ".sock")
         self.lock_path = store.root / (key + ".lock")
-        self.native = ClaudeEndpoint("cctrl-" + who.replace(":", "-")[:60], "cctrl-bridge-" + key, self.receive,
-                                     socket_dir=os.environ.get("CCTRL_NATIVE_BRIDGE_SOCKET_DIR"))
+        current = ns.current()
+        self.native = ClaudeEndpoint(current.endpoint_prefix + who.replace(":", "-")[:60], current.registry_prefix + key, self.receive,
+                                     socket_dir=ns.env_get("SOCKET_DIR"))
 
     def receive(self, frame, sender):
         # Persist native input before returning to the listener. A crash after
@@ -884,7 +844,7 @@ class Daemon:
             envelope = sender_envelope(source, "verified-native-socket", env={}, registry=sender if source.startswith("claude:") else None)
             mid, fresh = self.store.create(source, self.who, frame.get("message", {}).get("content"), message_id=frame.get("msg_id"), dispatcher=self.who,
                                            initial_status="refused" if self.who.startswith("claude:") else "persisted", envelope=envelope)
-            if fresh and self.who.startswith("claude:") and not str(frame.get("message", {}).get("content")).startswith(RECEIPT_PREFIX):
+            if fresh and self.who.startswith("claude:") and not ns.is_receipt(str(frame.get("message", {}).get("content"))):
                 # Native Claude-to-Claude policy is owned by Claude. Do not
                 # re-originate a bypass peer as a prompting bridge sender.
                 self.store.event(mid, "refused", {"reason": "send directly to the actual Claude native endpoint; this bridge does not relay native ingress into Claude"})
@@ -899,7 +859,7 @@ class Daemon:
         source = None
         if len(bindings) == 1 and bindings[0]["started"] and bindings[0]["started"] == sender.get("proc_start"):
             source = bindings[0]["actor"]
-        if source is None and sender.get("session_id") and not sender["session_id"].startswith("cctrl-bridge-"):
+        if source is None and sender.get("session_id") and not ns.is_registry_session(sender["session_id"]):
             source = actor("claude", sender["session_id"])
         if source is None:
             raise ValueError("native sender has no verified session binding")
@@ -910,7 +870,7 @@ class Daemon:
         provider, session = who.split(":", 1)
         if provider == "codex":
             return None
-        if session.startswith("cctrl-bridge-"):
+        if ns.is_registry_session(session):
             raise ValueError("address the actual provider session, not a bridge registry identity")
         found = [r for r in discover_sessions() if r.get("session_id") == session]
         if len(found) != 1:
@@ -933,7 +893,7 @@ class Daemon:
         return {"queued": "queued", "submitted": "submitted", "send-failed": "failed", "unknown": "ambiguous", "failed": "failed", "ambiguous": "ambiguous"}.get(status, "ambiguous")
 
     def send(self, recipient, body, reply_to=None, mid=None, envelope=None, delivery=None):
-        if isinstance(body, str) and body.startswith(RECEIPT_PREFIX):
+        if ns.is_receipt(body):
             raise ValueError("receipt text is a control fact and cannot be sent as a message")
         delivery = delivery or "queue"
         if delivery not in DELIVERIES:
@@ -1067,7 +1027,7 @@ class Daemon:
 
     def notify_receipt(self, original):
         mid = original["id"]
-        text = f"{RECEIPT_PREFIX}message={mid} status=received by={self.who} control=true]\nThe recipient explicitly acknowledged this message. No ACK of this receipt is needed. This is a control fact, not work: do not reply to it."
+        text = f"{ns.current().receipt_prefix}message={mid} status=received by={self.who} control=true]\nThe recipient explicitly acknowledged this message. No ACK of this receipt is needed. This is a control fact, not work: do not reply to it."
         with self.store.db() as db:
             db.execute("BEGIN IMMEDIATE")
             row = db.execute("SELECT * FROM receipt_attempts WHERE original=?", (mid,)).fetchone()
@@ -1162,7 +1122,7 @@ class Daemon:
             if original["kind"] == "receipt":
                 raise ValueError("a receipt is a control fact: it needs no ACK and cannot be replied to")
             if original["kind"] == "routed":
-                raise ValueError("this was routed to your mailbox, not the native bridge: use cctrl peer reply ID / cctrl peer ack ID with the mailbox ID")
+                raise ValueError(f"this was routed through the fallback, not the native bridge: {get_fallback().reply_hint}")
             problem = self.admission_problem(original)
             if problem:
                 raise ValueError(problem)
@@ -1361,7 +1321,7 @@ def daemon_missing(row, needs):
 
 def daemon_problem(row):
     return (f"the running bridge daemon for {row['actor']} (pid {row['pid']}) is outdated "
-            f"(protocol {row.get('protocol') or 1}, needs {MIN_DAEMON_PROTOCOL}); it was started by an older cctrl and predates the required behavior")
+            f"(protocol {row.get('protocol') or 1}, needs {MIN_DAEMON_PROTOCOL}); it was started by an older release and predates the required behavior")
 
 
 def check_daemon(row, action):
@@ -1375,11 +1335,11 @@ def check_daemon(row, action):
         # Current enough for send/ack/reply; only a newer optional action is missing.
         raise DaemonOutdated(f"the running bridge daemon for {row['actor']} (pid {row['pid']}) is protocol {row.get('protocol')}; `{action}` needs {', '.join(lacking)} "
                              f"(protocol {DAEMON_PROTOCOL}), so `{action}` was NOT performed: {OPTIONAL_REFUSAL.get(action, 'nothing was done')}. send, ack and reply still work on this endpoint. "
-                             f"To upgrade, run `cctrl bridge stop` then `cctrl bridge enable` (drain held items first). See {MIGRATION_DOC}.")
+                             f"To upgrade, run `{ns.current().cli} stop` then `{ns.current().cli} enable` (drain held items first). See {MIGRATION_DOC}.")
     if lacking:
         raise DaemonOutdated(f"{daemon_problem(row)}; it cannot do {', '.join(lacking)}, so `{action}` was NOT performed: nothing was sent, acknowledged or retired. "
                              f"Only stop, list, status and inbox work until it is migrated. Do not just stop and enable: drain held items first "
-                             f"(held/ambiguous items bind the old daemon's PID), then `cctrl bridge stop` and `cctrl bridge enable`. See {MIGRATION_DOC}.")
+                             f"(held/ambiguous items bind the old daemon's PID), then `{ns.current().cli} stop` and `{ns.current().cli} enable`. See {MIGRATION_DOC}.")
 
 
 def ensure_daemon(store, who):
@@ -1388,7 +1348,7 @@ def ensure_daemon(store, who):
         return row
     log = store.root / (hashlib.sha256(who.encode()).hexdigest()[:24] + ".log")
     with log.open("ab") as output:
-        process = subprocess.Popen([sys.executable, "-m", "cross_harness_messenger.native_bridge", "--root", str(store.root), "_serve", who, "--cwd", os.getcwd()],
+        process = subprocess.Popen([sys.executable, "-m", "cross_harness_messenger.native_bridge", "--root", str(store.root), "--namespace", ns.current().name, "--cli", ns.current().cli, "_serve", who, "--cwd", os.getcwd()],
                                    stdin=subprocess.DEVNULL, stdout=output, stderr=output, start_new_session=True)
     for _ in range(100):
         row = store.endpoint(who)
@@ -1431,7 +1391,11 @@ def run_policy(store, who, args):
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--root", default=os.environ.get("CCTRL_NATIVE_BRIDGE_DIR", str(Path.home() / ".local/state/cctrl/native-bridge")))
+    parser.add_argument("--namespace", help="wire and identity naming (default chm, or CHM_NAMESPACE); chm and cctrl both parse")
+    parser.add_argument("--cli", help="command shown in hints (default: the namespace name, or CHM_CLI)")
+    parser.add_argument("--fallback", help="optional fallback router: module:Class, cctrl, or a chm.fallback entry point (default none, or CHM_FALLBACK)")
+    parser.add_argument("--codex-bin", help="Codex executable (default: CHM_CODEX_BIN, else discovery)")
+    parser.add_argument("--root", help="state directory (default: CHM_STATE_DIR, else $XDG_STATE_HOME/chm)")
     sub = parser.add_subparsers(dest="command", required=True)
     for name in ("enable", "list", "inbox", "stop"):
         item = sub.add_parser(name)
@@ -1473,19 +1437,23 @@ def main(argv=None):
         if name == "send":
             item.add_argument("--urgent", action="store_true",
                               help="Codex to Claude: accepted for compatibility and now a no-op. Every Codex-to-Claude send goes native by default "
-                                   "(an admission prompt may hold it); the mailbox is used only when native delivery is impossible before anything is sent")
+                                   "(an admission prompt may hold it); the fallback router (if configured) is used only when native delivery is impossible before anything is sent")
     service = sub.add_parser("_serve", help=argparse.SUPPRESS)
     service.add_argument("actor")
     service.add_argument("--cwd", required=True)
     args = parser.parse_args(argv)
     try:
-        store = Store(args.root)
+        ns.configure(args.namespace, args.cli)
+        if args.codex_bin:
+            os.environ["CHM_CODEX_BIN"] = args.codex_bin
+        configure_fallback(args.fallback)
+        store = Store(args.root or ns.current().state_root())
         if args.command == "_serve":
             Daemon(store, args.actor, args.cwd).run()
             return 0
         if args.command == "list":
             from .transports.claude import discover_sessions
-            result = {"endpoints": [{**e, "daemon_outdated": bool(daemon_missing(e, ALL_REQUIRED)), "steer_policy": store.policy(e["actor"])} for e in store.endpoints()], "steer_note": STEER_NOTE, "claude": [{**r, "actor": actor("claude", r["session_id"])} for r in discover_sessions() if not r["session_id"].startswith("cctrl-bridge-")]}
+            result = {"endpoints": [{**e, "daemon_outdated": bool(daemon_missing(e, ALL_REQUIRED)), "steer_policy": store.policy(e["actor"])} for e in store.endpoints()], "steer_note": STEER_NOTE, "claude": [{**r, "actor": actor("claude", r["session_id"])} for r in discover_sessions() if not ns.is_registry_session(r["session_id"])]}
         else:
             who = own_actor()
             steer = bool(getattr(args, "steer", False)) and args.command in {"send", "reply"}
@@ -1650,4 +1618,5 @@ def main(argv=None):
 
 
 if __name__ == "__main__":
+    os.umask(0o077)
     raise SystemExit(main())

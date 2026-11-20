@@ -17,7 +17,21 @@ from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
+sys.path.insert(0, str(ROOT / "tests"))
+from cross_harness_messenger import adapters
+from cross_harness_messenger import namespace as ns
 from cross_harness_messenger import native_bridge as bridge
+from fake_router import FakeRouter
+
+ROUTER = FakeRouter()
+
+
+def setUpModule():
+    adapters.set_fallback(ROUTER)
+
+
+def tearDownModule():
+    adapters.set_fallback(None)
 from cross_harness_messenger.transports import codex as bridge_codex
 
 
@@ -430,7 +444,7 @@ class LedgerTests(unittest.TestCase):
         self.assertTrue(result["handled"])
 
     def test_receipts_are_control_facts_never_inbox_work_never_acked_or_replied(self):
-        text = "[cctrl-bridge receipt message=%s status=received by=codex:receiver control=true]\nx" % uuid.uuid4()
+        text = "[chm-bridge receipt message=%s status=received by=codex:receiver control=true]\nx" % uuid.uuid4()
         rid, _ = self.store.create("codex:receiver", "codex:sender", text)
         row = self.store.get(rid, "codex:sender")
         self.assertEqual(("receipt", "receipt"), (row["kind"], row["status"]))
@@ -460,11 +474,11 @@ class LedgerTests(unittest.TestCase):
         self.assertEqual("receipt", self.store.get(rid, "codex:sender")["kind"])
 
     def test_sender_envelope_is_one_snapshot_with_provenance_and_no_inference(self):
-        env = {"CCTRL_SESSION_NAME": "Review\nSession", "CCTRL_HARNESS": "codex-cli", "HOME": "/secret/home", "API_KEY": "hunter2"}
+        env = {"CHM_SESSION_NAME": "Review\nSession", "CHM_HARNESS": "codex-cli", "HOME": "/secret/home", "API_KEY": "hunter2"}
         snap = bridge.sender_envelope("codex:abc", "environment-claimed", env=env)
         self.assertEqual(("codex", "abc"), (snap["provider"], snap["session_id"]))
-        self.assertEqual({"value": "Review Session", "basis": "claimed:CCTRL_SESSION_NAME"}, snap["display_name"])
-        self.assertEqual({"value": "codex-cli", "basis": "claimed:CCTRL_HARNESS"}, snap["harness"])
+        self.assertEqual({"value": "Review Session", "basis": "claimed:CHM_SESSION_NAME"}, snap["display_name"])
+        self.assertEqual({"value": "codex-cli", "basis": "claimed:CHM_HARNESS"}, snap["harness"])
         self.assertEqual({"value": None, "basis": "unknown"}, snap["reported_source"])
         self.assertEqual("environment-claimed", snap["identity_basis"])
         self.assertNotIn("hunter2", json.dumps(snap))
@@ -473,7 +487,7 @@ class LedgerTests(unittest.TestCase):
         self.assertEqual({"value": None, "basis": "unknown"}, bare["display_name"])
         self.assertEqual({"value": None, "basis": "unknown"}, bare["harness"])
         registry = {"name": "reviewer", "session_id": "abc", "kind": "vscode"}
-        reported = bridge.sender_envelope("claude:abc", "ancestor-registry", env={"CCTRL_HARNESS": "claude-code"}, registry=registry)
+        reported = bridge.sender_envelope("claude:abc", "ancestor-registry", env={"CHM_HARNESS": "claude-code"}, registry=registry)
         self.assertEqual({"value": "reviewer", "basis": "provider-registry"}, reported["display_name"])
         self.assertEqual({"value": "vscode", "basis": "provider-registry"}, reported["reported_source"])
         self.assertEqual("claude-code", reported["harness"]["value"])
@@ -481,14 +495,14 @@ class LedgerTests(unittest.TestCase):
 
     def test_send_stores_envelope_routing_ids_come_from_the_actor_and_wire_text_shows_it(self):
         mid = str(uuid.uuid4())
-        claimed = bridge.sender_envelope("codex:sender", "environment-claimed", env={"CCTRL_SESSION_NAME": "alpha"})
+        claimed = bridge.sender_envelope("codex:sender", "environment-claimed", env={"CHM_SESSION_NAME": "alpha"})
         claimed["provider"], claimed["session_id"] = "claude", "someone-else"
         self.daemon.deliver = self.delivery
         value = self.daemon.send("codex:receiver", "hello", mid=mid, envelope=claimed)
         self.assertEqual(("codex", "sender"), (value["envelope"]["provider"], value["envelope"]["session_id"]))
         self.assertEqual("alpha", value["envelope"]["display_name"]["value"])
         wire = self.deliveries[0][1]
-        self.assertIn('Sender: name="alpha" (claimed:CCTRL_SESSION_NAME); provider=codex; session=sender;', wire)
+        self.assertIn('Sender: name="alpha" (claimed:CHM_SESSION_NAME); provider=codex; session=sender;', wire)
         self.assertIn("harness=unknown", wire)
         self.assertIn("reported_source=unknown", wire)
         again = self.daemon.send("codex:receiver", "hello", mid=mid)
@@ -581,7 +595,7 @@ class CliProcessTests(unittest.TestCase):
         self.root = Path(self.temp.name)
         self.env = dict(os.environ)
         for key in ["CODEX_THREAD_ID", "CODEX_SESSION_ID", "CLAUDE_CODE_SESSION_ID", "CLAUDECODE",
-                    "CCTRL_EXTERNAL_IDENTITY", "CCTRL_CALLER_UMASK", "TMUX", "TMUX_PANE", "CCTRL_PEER", "CCTRL_SESSION_NAME"]:
+                    "CHM_CALLER_UMASK", "CHM_NAMESPACE", "CHM_CLI", "CHM_SESSION_NAME", "CHM_HARNESS", "TMUX", "TMUX_PANE"]:
             self.env.pop(key, None)
         self.proxy = self.root / "codex"
         self.proxy.write_text(PROXY)
@@ -591,18 +605,16 @@ class CliProcessTests(unittest.TestCase):
         self.mode.write_text("accept")
         self.env.update({"HOME": str(self.root / "home"), "CODEX_HOME": str(self.root / "codex-home"),
                          "CLAUDE_CONFIG_DIR": str(self.root / "claude"),
-                         "CCTRL_NATIVE_BRIDGE_DIR": str(self.root / "ledger"),
-                         "CCTRL_NATIVE_BRIDGE_SOCKET_DIR": str(self.root / "s"),
-                         "CCTRL_STATE_DIR": str(self.root / "state"),
+                         "CHM_STATE_DIR": str(self.root / "ledger"),
+                         "CHM_SOCKET_DIR": str(self.root / "s"),
                          "XDG_CONFIG_HOME": str(self.root / "config"),
                          "XDG_STATE_HOME": str(self.root / "xdg-state"),
-                         "CCTRL_DATA_DIR": str(self.root / "data"),
-                         "CCTRL_HOST_ID_FILE": str(self.root / "data" / "host-id"),
-                         "CCTRL_PEER_SEAL_KEY_FILE": str(self.root / "seal.key"),
-                         "CCTRL_SESSION_METADATA_DIR": str(self.root / "sessions"),
-                         "CCTRL_CODEX_BIN": str(self.proxy),
-                         "CCTRL_CODEX_APP_SERVER_SOCKET": "/fixture/no-live-socket",
-                         "CCTRL_CODEX_APP_SERVER_TRANSPORT": "jsonl",
+                         "CHM_CODEX_BIN": str(self.proxy),
+                         "CHM_CODEX_APP_SERVER_SOCKET": "/fixture/no-live-socket",
+                         "CHM_CODEX_APP_SERVER_TRANSPORT": "jsonl",
+                         "CHM_FALLBACK": "fake_router:FakeRouter",
+                         "FAKE_ROUTER_DIR": str(self.root / "router"),
+                         "PYTHONPATH": os.pathsep.join([str(ROOT / "src"), str(ROOT / "tests")]),
                          "BRIDGE_FIXTURE_LOG": str(self.log), "BRIDGE_FIXTURE_MODE": str(self.mode),
                          "CODEX_THREAD_ID": str(uuid.uuid4())})
         self.rows = []
@@ -677,32 +689,11 @@ class CliProcessTests(unittest.TestCase):
         self.assertEqual("ambiguous", again["status"])
         self.assertEqual(1, len(self.queue_calls()))
 
-    def test_mcp_native_public_entry_uses_actual_session_and_rejects_impersonation(self):
-        from peer_mcp import Bridge, McpError
-        mid = str(uuid.uuid4())
-        target = "codex:" + str(uuid.uuid4())
-        # An old mailbox --as binding must not become native sender identity.
-        mcp = Bridge(str(ROOT / "cctrl"), "unrelated-mailbox-identity")
-        with patch.dict(os.environ, self.env, clear=True):
-            endpoint = mcp.call_tool("native_enable", {})["data"]
-            self.rows.append(endpoint)
-            args = {"to": target, "body": "MCP native fixture", "id": mid}
-            first = mcp.call_tool("native_send", args)["data"]
-            second = mcp.call_tool("native_send", args)["data"]
-            status = mcp.call_tool("native_status", {"id": mid})["data"]
-            self.assertEqual(first, second)
-            self.assertEqual(mid, status["id"])
-            self.assertEqual("codex:" + self.env["CODEX_THREAD_ID"], first["sender"])
-            self.assertEqual("queued", status["status"])
-            for field in ["from", "as"]:
-                with self.subTest(field=field), self.assertRaises(McpError):
-                    mcp.call_tool("native_send", {**args, field: "borrowed-session"})
-        self.assertEqual(1, len(self.queue_calls()))
     def test_cli_ack_retires_native_queue_item_and_inbox_does_not_double_expose(self):
         from cross_harness_messenger.transports.claude import ClaudeEndpoint, discover_sessions
         row = self.enable()
         received = queue.Queue()
-        endpoint = ClaudeEndpoint("cctrl-fixture", "cctrl-bridge-fixture",
+        endpoint = ClaudeEndpoint("chm-fixture", "chm-bridge-fixture",
                                   lambda frame, sender: received.put((frame, sender)),
                                   config_dir=self.root / "claude", socket_dir=self.root / "peer")
         endpoint.open()
@@ -716,7 +707,7 @@ class CliProcessTests(unittest.TestCase):
             with store.db() as db:
                 db.execute("INSERT INTO endpoints VALUES (?,?,?,?,?,?,?)", (
                     fixture_actor, os.getpid(), bridge.start_identity(os.getpid()),
-                    "/fixture/no-control-socket", endpoint.socket_path, "cctrl-fixture", str(self.root)))
+                    "/fixture/no-control-socket", endpoint.socket_path, "chm-fixture", str(self.root)))
             target = next(r for r in discover_sessions(self.root / "claude") if r["pid"] == row["pid"])
             inbound = str(uuid.uuid4())
             self.assertEqual("submitted", endpoint.send(target, "Native Claude fixture work", msg_id=inbound)["status"])
@@ -745,7 +736,7 @@ class CliProcessTests(unittest.TestCase):
             endpoint.close()
 
     def test_cli_codex_envelope_uses_provider_thread_name_and_keeps_harness_separate(self):
-        self.env.update({"BRIDGE_FIXTURE_THREAD_NAME": "Provider Title", "CCTRL_SESSION_NAME": "claimed title"})
+        self.env.update({"BRIDGE_FIXTURE_THREAD_NAME": "Provider Title", "CHM_SESSION_NAME": "claimed title"})
         self.enable()
         target = "codex:" + str(uuid.uuid4())
         sent = self.cli("send", target, "--json", "--harness", "codex-cli", "--", "hello")
@@ -765,7 +756,7 @@ class CliProcessTests(unittest.TestCase):
         self.assertEqual("unknown", sent["envelope"]["harness"]["basis"])
 
     def test_cli_send_snapshots_envelope_once_and_shows_unknowns(self):
-        self.env.update({"CCTRL_SESSION_NAME": "alpha session", "CCTRL_HARNESS": "codex-cli", "API_TOKEN": "must-not-leak"})
+        self.env.update({"CHM_SESSION_NAME": "alpha session", "CHM_HARNESS": "codex-cli", "API_TOKEN": "must-not-leak"})
         self.enable()
         target = "codex:" + str(uuid.uuid4())
         mid = str(uuid.uuid4())
@@ -777,7 +768,7 @@ class CliProcessTests(unittest.TestCase):
         self.assertEqual("provider-reported:thread/read", env["reported_source"]["basis"])
         self.assertEqual("environment-claimed", env["identity_basis"])
         text = self.queue_calls()[0]["params"]["input"][0]["text"]
-        self.assertIn('Sender: name="alpha session" (claimed:CCTRL_SESSION_NAME)', text)
+        self.assertIn('Sender: name="alpha session" (claimed:CHM_SESSION_NAME)', text)
         self.assertNotIn("must-not-leak", json.dumps(first) + text)
         self.assertEqual(first["envelope"], self.cli("status", mid, "--json")["envelope"])
 
@@ -785,16 +776,16 @@ class CliProcessTests(unittest.TestCase):
         from cross_harness_messenger.transports.claude import ClaudeEndpoint, discover_sessions
         row = self.enable()
         received = queue.Queue()
-        # This is an honest cctrl endpoint emulating protocol transport, not
+        # This is an honest bridge endpoint emulating protocol transport, not
         # evidence that a real Claude model consumed or replied to the input.
         fixture_session = "fixture-native-session"
-        endpoint = ClaudeEndpoint("cctrl-fixture", "cctrl-bridge-fixture",
+        endpoint = ClaudeEndpoint("chm-fixture", "chm-bridge-fixture",
                                   lambda frame, sender: received.put((frame, sender)),
                                   config_dir=self.root / "claude", socket_dir=self.root / "peer")
         endpoint.open()
         try:
             # Only the private fixture registry emulates a provider session.
-            # Its display name remains cctrl-fixture; no installed provider or
+            # Its display name remains chm-fixture; no installed provider or
             # live user record is changed or used as verification evidence.
             endpoint.session_id = fixture_session
             endpoint.record["sessionId"] = fixture_session
@@ -805,7 +796,7 @@ class CliProcessTests(unittest.TestCase):
             with store.db() as db:
                 db.execute("INSERT INTO endpoints VALUES (?,?,?,?,?,?,?)", (
                     fixture_actor, os.getpid(), bridge.start_identity(os.getpid()),
-                    "/fixture/no-control-socket", endpoint.socket_path, "cctrl-fixture", str(self.root)))
+                    "/fixture/no-control-socket", endpoint.socket_path, "chm-fixture", str(self.root)))
             outbound_id = str(uuid.uuid4())
             outbound = self.cli("send", fixture_actor, "--json", "--urgent", "--id", outbound_id,
                                 "--", "Codex to native Claude fixture")
@@ -833,36 +824,26 @@ class CliProcessTests(unittest.TestCase):
         finally:
             endpoint.close()
 
-    # ---- Codex -> Claude: native first, mailbox fallback (an operator decision) ----------
+    # ---- Codex -> Claude: native first, optional fallback router ---------------
 
-    def cctrl(self, *args, extra=None, drop=(), check=True):
-        env = {k: v for k, v in {**self.env, **(extra or {})}.items() if k not in drop}
-        proc = subprocess.run([str(ROOT / "cctrl"), *args], env=env, capture_output=True, text=True, timeout=45)
-        if check:
-            self.assertEqual(0, proc.returncode, proc.stdout + proc.stderr)
-        return proc
+    @property
+    def router(self):
+        return FakeRouter(self.root / "router")
+
+    def live_backing_peer(self):
+        """A Claude session id the fake router can resolve to exactly one peer."""
+        sid = str(uuid.uuid4())
+        peer = "peer-" + sid[:8]
+        self.router.register(sid, peer)
+        return sid, peer
+
+    def mailbox_messages(self):
+        return self.router.messages()
 
     def raw(self, *args, extra=None, drop=()):
         env = {k: v for k, v in {**self.env, **(extra or {})}.items() if k not in drop}
         return subprocess.run([sys.executable, "-m", "cross_harness_messenger.native_bridge", *args],
                               cwd=ROOT, env=env, capture_output=True, text=True, timeout=45)
-
-    def claude_backing_peer(self):
-        """A Claude session with a mailbox identity; returns (session id, peer name)."""
-        sid = str(uuid.uuid4())
-        proc = self.cctrl("peer", "whoami", "--json", extra={"CLAUDE_CODE_SESSION_ID": sid}, drop=("CODEX_THREAD_ID",))
-        return sid, json.loads(proc.stdout)["name"]
-
-    def live_backing_peer(self):
-        """A live Claude in a fake tmux pane with a registered peer; returns (session id, peer name)."""
-        conv = str(uuid.uuid4())
-        return conv, self.fake_pane("TMUX--" + conv[:8], conv)
-
-    def mailbox_messages(self):
-        path = self.root / "data" / "messages.jsonl"
-        if not path.exists():
-            return []
-        return [json.loads(line) for line in path.read_text().splitlines() if line.strip()]
 
     def ledger_count(self):
         with bridge.Store(self.root / "ledger").db() as db:
@@ -917,41 +898,28 @@ class CliProcessTests(unittest.TestCase):
         self.assertIn("Nothing was delivered", out["note"])
         self.assertEqual([], self.mailbox_messages())
 
-    def fake_pane(self, tmux_session, conversation, live=True, claim=None, start=None):
-        """A fake Claude in a fake tmux pane: a real process, its ~/.claude/sessions
-        file (pid + procStart) and a stub tmux listing the pane. The peer backing the
-        tmux session is a registry entry with no session-id binding of its own."""
-        proc = subprocess.Popen(["sleep", "300"])
-        self.addCleanup(lambda: (proc.kill(), proc.wait()))
-        started = subprocess.run(["ps", "-o", "lstart=", "-p", str(proc.pid)], capture_output=True, text=True,
-                                 env={**os.environ, "LC_ALL": "C", "TZ": "UTC"}).stdout
-        started = " ".join(started.split())
-        pane = "%" + str(proc.pid)
-        sessions = self.root / "claude" / "sessions"
-        sessions.mkdir(parents=True, exist_ok=True)
-        (sessions / (str(proc.pid) + ".json")).write_text(json.dumps({
-            "pid": proc.pid, "sessionId": conversation, "name": tmux_session, "procStart": start or started,
-            "tmux": (claim or tmux_session) + ":@1." + pane, "messagingSocketPath": ""}))
-        if not live:
-            proc.kill()
-            proc.wait()
-        panes = self.root / "panes.tsv"
-        with panes.open("a") as handle:
-            handle.write(f"{tmux_session}\t{pane}\t{proc.pid}\n")
-        bindir = self.root / "bin"
-        bindir.mkdir(exist_ok=True)
-        stub = bindir / "tmux"
-        stub.write_text('#!/bin/sh\ncase "$*" in *list-panes*) cat "' + str(panes) + '" ;; *) exit 1 ;; esac\n')
-        stub.chmod(0o755)
-        self.env["PATH"] = str(bindir) + os.pathsep + self.env["PATH"]
-        _, template = self.claude_backing_peer()
-        peers_file = self.root / "data" / "peers.json"
-        peers = json.loads(peers_file.read_text())
-        entry = {k: v for k, v in peers[template].items() if k not in ("external_identity", "provider_task_id")}
-        name = "peer-" + tmux_session
-        peers[name] = {**entry, "name": name, "tmux_target": tmux_session, "session": tmux_session}
-        peers_file.write_text(json.dumps(peers))
-        return name
+    def test_without_a_fallback_a_codex_to_claude_send_with_no_endpoint_stays_native_and_failed(self):
+        self.enable()
+        sid, _ = self.live_backing_peer()  # registered with the router, which is not loaded here
+        proc = self.raw("send", "claude:" + sid, "--json", "--", "hello", drop=("CHM_FALLBACK",))
+        self.assertEqual(0, proc.returncode, proc.stdout + proc.stderr)
+        out = json.loads(proc.stdout)
+        self.assertEqual(("native", "failed", False), (out["routed"], out["status"], out["fallback"]["used"]))
+        self.assertIn("no fallback router is configured", out["fallback"]["refused"])
+        self.assertEqual([], self.mailbox_messages())
+
+    def test_a_routed_record_replied_through_the_cli_names_the_routers_reply_hint(self):
+        self.enable()
+        sid, _ = self.live_backing_peer()
+        sent = json.loads(self.raw("send", "claude:" + sid, "--json", "--", "please look").stdout)
+        self.assertEqual("mailbox", sent["status"])
+        store = bridge.Store(self.root / "ledger")
+        with self.assertRaises(ValueError) as caught:
+            daemon = bridge.Daemon.__new__(bridge.Daemon)
+            daemon.store, daemon.who = store, "claude:" + sid
+            with patch.object(adapters, "_active", FakeRouter()):
+                daemon.handle({"actor": "claude:" + sid, "action": "reply", "id": sent["id"], "body": "x"})
+        self.assertIn("reply through the fake outbox", str(caught.exception))
 
     def refused_fallback_send(self, sid, body="hello"):
         """A default send where native is impossible and the mailbox fallback is refused: the failed native row comes back."""
@@ -962,142 +930,6 @@ class CliProcessTests(unittest.TestCase):
         self.assertEqual(("native", "failed", False), (out["routed"], out["status"], out["fallback"]["used"]), out)
         self.assertEqual([], self.mailbox_messages())
         return out
-
-    def by_session(self, sid):
-        proc = self.cctrl("peer", "by-session", "claude:" + sid, "--json", check=False)
-        return proc.returncode, json.loads(proc.stdout)
-
-    def test_by_session_resolves_a_live_claude_in_the_peers_pane(self):
-        conv = str(uuid.uuid4())
-        peer = self.fake_pane("TMUX--live", conv)
-        rc, out = self.by_session(conv)
-        self.assertEqual((0, peer), (rc, out.get("peer")), out)
-        sent = self.raw("send", "claude:" + conv, "--json", "--", "hello live")
-        self.assertEqual(0, sent.returncode, sent.stdout + sent.stderr)
-        self.assertEqual(peer, json.loads(sent.stdout)["mailbox_peer"])
-
-    def test_by_session_refuses_a_stale_active_record_when_the_pane_runs_another_conversation(self):
-        old, running = str(uuid.uuid4()), str(uuid.uuid4())
-        peer = self.fake_pane("TMUX--reused", running)
-        sessions = self.root / "sessions"
-        sessions.mkdir(exist_ok=True)
-        (sessions / "stale.json").write_text(json.dumps({
-            "agent": "claude", "name": "TMUX--reused", "peer": peer, "tmux_session": "TMUX--reused",
-            "conversation_id": old, "provider_task_id": old, "lifecycle_state": "active"}))
-        rc, out = self.by_session(old)
-        self.assertEqual((66, "not-live"), (rc, out["error"]["code"]), out)
-        self.assertNotIn("different live conversation", out["error"]["message"])
-        out = self.refused_fallback_send(old, "to the old conversation")
-        self.assertIn("no live Claude process", out["fallback"]["refused"])
-
-    def test_by_session_a_dead_active_record_does_not_block_the_live_conversation(self):
-        conv = str(uuid.uuid4())
-        live_peer = self.fake_pane("TMUX--twin", conv)
-        self.fake_pane("TMUX--twin-dead", conv, live=False)
-        sessions = self.root / "sessions"
-        sessions.mkdir(exist_ok=True)
-        for name in ("TMUX--twin", "TMUX--twin-dead"):
-            (sessions / (name + ".json")).write_text(json.dumps({
-                "agent": "claude", "name": name, "peer": "peer-" + name, "tmux_session": name,
-                "conversation_id": conv, "provider_task_id": conv, "lifecycle_state": "active"}))
-        rc, out = self.by_session(conv)
-        self.assertEqual((0, live_peer), (rc, out.get("peer")), out)
-
-    def test_by_session_refuses_when_the_conversation_is_not_live_anywhere(self):
-        self.fake_pane("TMUX--other", str(uuid.uuid4()))
-        missing = str(uuid.uuid4())
-        rc, out = self.by_session(missing)
-        self.assertEqual((66, "not-live"), (rc, out["error"]["code"]), out)
-        out = self.refused_fallback_send(missing, "nobody home")
-        self.assertIn("no live Claude process", out["fallback"]["refused"])
-
-    def test_by_session_refuses_a_dead_process_for_the_conversation(self):
-        conv = str(uuid.uuid4())
-        self.fake_pane("TMUX--gone", conv, live=False)
-        rc, out = self.by_session(conv)
-        self.assertEqual((66, "not-live"), (rc, out["error"]["code"]), out)
-
-    def test_by_session_refuses_two_live_panes_for_one_conversation(self):
-        conv = str(uuid.uuid4())
-        self.fake_pane("TMUX--a", conv)
-        self.fake_pane("TMUX--b", conv)
-        rc, out = self.by_session(conv)
-        self.assertEqual((66, "ambiguous-backing-peer"), (rc, out["error"]["code"]), out)
-
-    def test_by_session_resolves_a_claude_in_a_tmux_session_renamed_after_launch(self):
-        conv = str(uuid.uuid4())
-        peer = self.fake_pane("TMUX--renamed", conv, claim="TMUX--before-rename")
-        rc, out = self.by_session(conv)
-        self.assertEqual((0, peer), (rc, out.get("peer")), out)
-
-    def test_by_session_renamed_session_still_refuses_a_pid_that_is_not_in_the_pane(self):
-        conv = str(uuid.uuid4())
-        self.fake_pane("TMUX--renamed2", conv, claim="TMUX--before-rename2")
-        panes = self.root / "panes.tsv"
-        rows = [line.split("\t") for line in panes.read_text().splitlines()]
-        rows[0][2] = "1"  # the pane's own process is now unrelated to the Claude pid
-        panes.write_text("".join("\t".join(r) + "\n" for r in rows))
-        rc, out = self.by_session(conv)
-        self.assertEqual((66, "not-live"), (rc, out["error"]["code"]), out)
-
-    def test_by_session_renamed_session_with_a_reused_pid_start_time_refuses(self):
-        conv = str(uuid.uuid4())
-        self.fake_pane("TMUX--renamed3", conv, claim="TMUX--before-rename3", start="Mon Jan  1 00:00:00 2001")
-        rc, out = self.by_session(conv)
-        self.assertEqual((66, "not-live"), (rc, out["error"]["code"]), out)
-
-    def test_by_session_renamed_session_with_two_live_claudes_refuses(self):
-        conv = str(uuid.uuid4())
-        self.fake_pane("TMUX--ren-a", conv, claim="TMUX--old-a")
-        self.fake_pane("TMUX--ren-b", conv, claim="TMUX--old-b")
-        rc, out = self.by_session(conv)
-        self.assertEqual((66, "ambiguous-backing-peer"), (rc, out["error"]["code"]), out)
-
-    def test_by_session_renamed_session_refuses_when_two_panes_with_that_id_both_hold_the_pid(self):
-        conv = str(uuid.uuid4())
-        self.fake_pane("TMUX--renamed4", conv, claim="TMUX--before-rename4")
-        panes = self.root / "panes.tsv"
-        pane = panes.read_text().split()[1]
-        real = panes.read_text()
-        # same pane id on another server, listed first; the pid descends from its process too
-        panes.write_text(f"TMUX--other-server\t{pane}\t{os.getpid()}\n" + real)
-        rc, out = self.by_session(conv)
-        self.assertEqual((66, "not-live"), (rc, out["error"]["code"]), out)
-
-    def test_send_with_two_live_panes_for_one_conversation_never_guesses_a_mailbox_peer(self):
-        conv = str(uuid.uuid4())
-        self.fake_pane("TMUX--send-a", conv)
-        self.fake_pane("TMUX--send-b", conv)
-        out = self.refused_fallback_send(conv)
-        self.assertIn("ambiguous", out["fallback"]["refused"].lower())
-        self.assertEqual(1, self.ledger_count())  # only the failed native row
-
-    def test_by_session_refuses_a_peers_json_identity_with_no_live_process(self):
-        sid, _ = self.claude_backing_peer()  # registers external_identity.session_id, no process
-        rc, out = self.by_session(sid)
-        self.assertEqual((66, "not-live"), (rc, out["error"]["code"]), out)
-        out = self.refused_fallback_send(sid, "to a dead identity")
-        self.assertIn("no live Claude process", out["fallback"]["refused"])
-
-    def test_by_session_refuses_a_stale_provider_task_id_on_a_tmux_peer(self):
-        conv = str(uuid.uuid4())
-        peer = self.fake_pane("TMUX--ptid", str(uuid.uuid4()))
-        peers_file = self.root / "data" / "peers.json"
-        peers = json.loads(peers_file.read_text())
-        peers[peer]["provider_task_id"] = conv
-        peers_file.write_text(json.dumps(peers))
-        rc, out = self.by_session(conv)
-        self.assertEqual((66, "not-live"), (rc, out["error"]["code"]), out)
-
-    def test_by_session_a_peers_json_identity_plus_a_live_process_resolves_once(self):
-        conv = str(uuid.uuid4())
-        peer = self.fake_pane("TMUX--both", conv)
-        peers_file = self.root / "data" / "peers.json"
-        peers = json.loads(peers_file.read_text())
-        peers[peer]["external_identity"] = {"session_id": conv}
-        peers_file.write_text(json.dumps(peers))
-        rc, out = self.by_session(conv)
-        self.assertEqual((0, peer), (rc, out.get("peer")), out)
 
     def test_claude_to_codex_and_codex_to_codex_are_unchanged_and_claude_to_claude_stays_rejected(self):
         claude = str(uuid.uuid4())
@@ -1119,23 +951,6 @@ class CliProcessTests(unittest.TestCase):
         self.assertEqual(("native", "queued"), (again["routed"], again["status"]))
         self.assertEqual([], self.mailbox_messages())
 
-    def test_reply_to_a_routed_mailbox_item_reaches_the_codex_sender(self):
-        sid, peer = self.live_backing_peer()
-        claude_env = {"CLAUDE_CODE_SESSION_ID": sid}
-        sent = json.loads(self.raw("send", "claude:" + sid, "--json", "--", "please look at the plan").stdout)
-        mailbox_id = sent["mailbox_id"]
-        codex_peer = self.mailbox_messages()[0]["from"]
-        self.assertNotEqual(peer, codex_peer)
-        self.cctrl("peer", "recv", "--all", "--as", peer, "--json", extra=claude_env, drop=("CODEX_THREAD_ID",))
-        reply = self.cctrl("peer", "reply", mailbox_id, "--as", peer, "--no-deliver", "--json", "--", "looks fine",
-                           extra=claude_env, drop=("CODEX_THREAD_ID",))
-        self.assertIn(reply.returncode, (0,))
-        inbox = json.loads(self.cctrl("peer", "inbox", "--as", codex_peer, "--json").stdout)
-        items = inbox if isinstance(inbox, list) else inbox.get("messages", inbox.get("items", []))
-        replies = [m for m in items if m.get("body") == "looks fine"]
-        self.assertEqual(1, len(replies), inbox)
-        self.assertEqual((peer, codex_peer), (replies[0]["from"], replies[0]["to"]))
-
     def test_routed_send_is_idempotent_for_a_stable_id(self):
         sid, _ = self.live_backing_peer()
         mid = str(uuid.uuid4())
@@ -1143,27 +958,6 @@ class CliProcessTests(unittest.TestCase):
         again = json.loads(self.raw("send", "claude:" + sid, "--json", "--id", mid, "--", "once").stdout)
         self.assertEqual(first["mailbox_id"], again["mailbox_id"])
         self.assertEqual(1, len(self.mailbox_messages()))
-
-    def test_mcp_native_send_is_native_first_with_a_mailbox_fallback_and_urgent_is_a_no_op(self):
-        from peer_mcp import Bridge, McpError, NATIVE_TOOLS
-        send = next(t for t in NATIVE_TOOLS if t["name"] == "native_send")
-        self.assertIn("urgent", send["inputSchema"]["properties"])
-        self.assertIn("default is the native bridge", send["description"].lower())
-        self.assertIn("no-op", send["description"].lower())
-        self.assertNotIn("urgent", next(t for t in NATIVE_TOOLS if t["name"] == "native_reply")["inputSchema"]["properties"])
-        sid, peer = self.live_backing_peer()
-        mcp = Bridge(str(ROOT / "cctrl"), "unrelated-mailbox-identity")
-        with patch.dict(os.environ, self.env, clear=True):
-            endpoint = mcp.call_tool("native_enable", {})["data"]
-            self.rows.append(endpoint)
-            out = mcp.call_tool("native_send", {"to": "claude:" + sid, "body": "via mcp"})["data"]
-            self.assertEqual(("mailbox", peer, True), (out["routed"], out["mailbox_peer"], out["fallback"]["used"]))
-            self.assertEqual(1, len(self.mailbox_messages()))
-            with self.assertRaises(McpError):
-                mcp.call_tool("native_send", {"to": "claude:" + sid, "body": "x", "urgent": "yes"})
-            urgent = mcp.call_tool("native_send", {"to": "claude:" + sid, "body": "now", "urgent": True})["data"]
-            self.assertEqual(("mailbox", True), (urgent["routed"], urgent["fallback"]["used"]))
-            self.assertEqual(2, len(self.mailbox_messages()))
 
     # ---- P3: the --steer CLI and MCP surface ----------------------------------
 
@@ -1359,33 +1153,6 @@ class CliProcessTests(unittest.TestCase):
                 self.assertIn(word, text, args)
 
     # MCP
-    def test_mcp_steer_flag_is_in_both_schemas_and_descriptions(self):
-        from peer_mcp import NATIVE_TOOLS
-        for name in ("native_send", "native_reply"):
-            tool = next(t for t in NATIVE_TOOLS if t["name"] == name)
-            self.assertEqual({"type": "boolean"}, tool["inputSchema"]["properties"]["steer"])
-            self.assertNotIn("steer", tool["inputSchema"]["required"])
-            self.assertIn("steer", tool["description"].lower())
-            self.assertIn("queue", tool["description"].lower())
-
-    def test_mcp_steer_maps_to_the_cli_flag_and_rejects_non_booleans(self):
-        from peer_mcp import Bridge, McpError
-        mcp = Bridge("/unused/cctrl", "mailbox-identity")
-        seen = []
-        mcp.cli = lambda command, *a, **k: seen.append(list(command)) or {"ok": True}
-        mcp.call_tool("native_send", {"to": "codex:t", "body": "b", "steer": True})
-        mcp.call_tool("native_reply", {"id": "m", "body": "b", "steer": True})
-        mcp.call_tool("native_send", {"to": "codex:t", "body": "b"})
-        mcp.call_tool("native_send", {"to": "codex:t", "body": "b", "steer": False})
-        for command in seen[:2]:
-            self.assertIn("--steer", command[:command.index("--")])
-        for command in seen[2:]:
-            self.assertNotIn("--steer", command)
-        with self.assertRaises(McpError):
-            mcp.call_tool("native_send", {"to": "codex:t", "body": "b", "steer": "yes"})
-        with self.assertRaises(McpError):
-            mcp.call_tool("native_reply", {"id": "m", "body": "b", "steer": 1})
-
     def test_real_daemon_advertises_protocol_and_stale_row_fails_closed(self):
         row = self.enable()
         self.assertEqual((bridge.DAEMON_PROTOCOL, False), (row["protocol"], row["daemon_outdated"]))
@@ -1432,13 +1199,13 @@ class MailboxRouteUnitTests(unittest.TestCase):
 
     def test_failed_mailbox_write_is_recorded_and_the_same_id_can_retry(self):
         mid = str(uuid.uuid4())
-        with patch.object(bridge, "backing_peer", return_value="peer-a"), \
-                patch.object(bridge, "mailbox_send", side_effect=bridge.RouteRefused("mailbox write failed")):
+        with patch.object(ROUTER, "resolve", return_value="peer-a"), \
+                patch.object(ROUTER, "send", side_effect=bridge.RouteRefused("mailbox write failed")):
             with self.assertRaises(bridge.RouteRefused):
                 bridge.route_to_mailbox(self.store, self.who, self.target, "body", mid)
         self.assertEqual("failed", self.store.get(mid, self.who)["status"])
-        with patch.object(bridge, "backing_peer", return_value="peer-a"), \
-                patch.object(bridge, "mailbox_send", return_value={"id": "msg_1"}) as send:
+        with patch.object(ROUTER, "resolve", return_value="peer-a"), \
+                patch.object(ROUTER, "send", return_value={"id": "msg_1"}) as send:
             out = bridge.route_to_mailbox(self.store, self.who, self.target, "body", mid)
             again = bridge.route_to_mailbox(self.store, self.who, self.target, "body", mid)
         self.assertEqual(("mailbox", "msg_1", "mailbox"), (out["routed"], out["mailbox_id"], out["status"]))
@@ -1447,8 +1214,8 @@ class MailboxRouteUnitTests(unittest.TestCase):
 
     def test_two_concurrent_retries_of_a_failed_row_write_one_mailbox_item(self):
         mid = str(uuid.uuid4())
-        with patch.object(bridge, "backing_peer", return_value="peer-a"), \
-                patch.object(bridge, "mailbox_send", side_effect=bridge.RouteRefused("mailbox write failed")):
+        with patch.object(ROUTER, "resolve", return_value="peer-a"), \
+                patch.object(ROUTER, "send", side_effect=bridge.RouteRefused("mailbox write failed")):
             with self.assertRaises(bridge.RouteRefused):
                 bridge.route_to_mailbox(self.store, self.who, self.target, "body", mid)
         self.assertEqual("failed", self.store.get(mid, self.who)["status"])
@@ -1476,8 +1243,8 @@ class MailboxRouteUnitTests(unittest.TestCase):
             with lock:
                 results.append(outcome)
 
-        with patch.object(bridge.Store, "get", get), patch.object(bridge, "backing_peer", return_value="peer-a"), \
-                patch.object(bridge, "mailbox_send", return_value={"id": "msg_1"}) as send:
+        with patch.object(bridge.Store, "get", get), patch.object(ROUTER, "resolve", return_value="peer-a"), \
+                patch.object(ROUTER, "send", return_value={"id": "msg_1"}) as send:
             threads = [threading.Thread(target=retry) for _ in range(2)]
             for t in threads:
                 t.start()
@@ -1491,26 +1258,26 @@ class MailboxRouteUnitTests(unittest.TestCase):
 
     def test_an_unknown_outcome_write_stays_routing_and_a_retry_is_refused(self):
         mid = str(uuid.uuid4())
-        unknown = bridge.UnknownOutcome("mailbox send did not complete (TimeoutExpired); it may or may not have been written. Check cctrl peer outbox")
-        with patch.object(bridge, "backing_peer", return_value="peer-a"), \
-                patch.object(bridge, "mailbox_send", side_effect=unknown):
+        unknown = bridge.UnknownOutcome("mailbox send did not complete (TimeoutExpired); it may or may not have been written. Check the outbox")
+        with patch.object(ROUTER, "resolve", return_value="peer-a"), \
+                patch.object(ROUTER, "send", side_effect=unknown):
             with self.assertRaises(bridge.RouteRefused):
                 bridge.route_to_mailbox(self.store, self.who, self.target, "body", mid)
         self.assertEqual("routing", self.store.get(mid, self.who)["status"])
-        with patch.object(bridge, "backing_peer", return_value="peer-a"), \
-                patch.object(bridge, "mailbox_send") as send:
+        with patch.object(ROUTER, "resolve", return_value="peer-a"), \
+                patch.object(ROUTER, "send") as send:
             with self.assertRaises(bridge.RouteRefused) as caught:
                 bridge.route_to_mailbox(self.store, self.who, self.target, "body", mid)
         send.assert_not_called()
-        self.assertIn("peer outbox", str(caught.exception))
+        self.assertIn("the fake outbox", str(caught.exception))
 
     def test_replay_of_a_completed_route_returns_the_record_even_if_the_peer_is_gone(self):
         mid = str(uuid.uuid4())
-        with patch.object(bridge, "backing_peer", return_value="peer-a"), \
-                patch.object(bridge, "mailbox_send", return_value={"id": "msg_1"}):
+        with patch.object(ROUTER, "resolve", return_value="peer-a"), \
+                patch.object(ROUTER, "send", return_value={"id": "msg_1"}):
             first = bridge.route_to_mailbox(self.store, self.who, self.target, "body", mid)
-        with patch.object(bridge, "backing_peer", side_effect=bridge.RouteRefused("gone")), \
-                patch.object(bridge, "mailbox_send") as send:
+        with patch.object(ROUTER, "resolve", side_effect=bridge.RouteRefused("gone")), \
+                patch.object(ROUTER, "send") as send:
             again = bridge.route_to_mailbox(self.store, self.who, self.target, "body", mid)
         send.assert_not_called()
         self.assertEqual(first["mailbox_id"], again["mailbox_id"])
@@ -1518,8 +1285,8 @@ class MailboxRouteUnitTests(unittest.TestCase):
     def test_an_id_from_a_native_message_row_is_not_reused_for_a_mailbox_route(self):
         mid = str(uuid.uuid4())
         self.store.create(self.who, self.target, "body", message_id=mid)
-        with patch.object(bridge, "backing_peer", return_value="peer-a"), \
-                patch.object(bridge, "mailbox_send") as send:
+        with patch.object(ROUTER, "resolve", return_value="peer-a"), \
+                patch.object(ROUTER, "send") as send:
             with self.assertRaises(bridge.RouteRefused) as caught:
                 bridge.route_to_mailbox(self.store, self.who, self.target, "body", mid)
         send.assert_not_called()
@@ -1528,23 +1295,23 @@ class MailboxRouteUnitTests(unittest.TestCase):
     def test_a_crash_between_ledger_and_mailbox_write_is_never_resent_blindly(self):
         mid = str(uuid.uuid4())
         self.store.create(self.who, self.target, "body", message_id=mid, initial_status="routing", kind="routed")
-        with patch.object(bridge, "backing_peer", return_value="peer-a"), \
-                patch.object(bridge, "mailbox_send") as send:
+        with patch.object(ROUTER, "resolve", return_value="peer-a"), \
+                patch.object(ROUTER, "send") as send:
             with self.assertRaises(bridge.RouteRefused) as caught:
                 bridge.route_to_mailbox(self.store, self.who, self.target, "body", mid)
         send.assert_not_called()
         
     def test_a_routed_record_cannot_be_acked_or_replied_through_the_bridge(self):
         mid = str(uuid.uuid4())
-        with patch.object(bridge, "backing_peer", return_value="peer-a"), \
-                patch.object(bridge, "mailbox_send", return_value={"id": "msg_1"}):
+        with patch.object(ROUTER, "resolve", return_value="peer-a"), \
+                patch.object(ROUTER, "send", return_value={"id": "msg_1"}):
             bridge.route_to_mailbox(self.store, self.who, self.target, "body", mid)
         daemon = bridge.Daemon.__new__(bridge.Daemon)
         daemon.store, daemon.who = self.store, self.target
         for action in ("ack", "reply"):
             with self.assertRaises(ValueError) as caught:
                 daemon.handle({"actor": self.target, "action": action, "id": mid, "body": "x"})
-            self.assertIn("mailbox", str(caught.exception))
+            self.assertIn("fallback", str(caught.exception))
         listed = self.store.inbox(self.target, "actionable")["messages"] + self.store.inbox(self.target, "stranded")["messages"]
         self.assertEqual([], listed)
 
@@ -1630,7 +1397,7 @@ class NativeFirstDispatchTests(unittest.TestCase):
             self.assertEqual(self.mid, out["fallback"]["native_id"])
             self.assertIn("turn ends", out["note"])
             self.assertEqual(1, mailbox.call_count)
-            self.assertEqual(str(uuid.uuid5(uuid.UUID(self.mid), "cctrl-mailbox-fallback")), mailbox.call_args.args[4])
+            self.assertEqual(str(uuid.uuid5(uuid.UUID(self.mid), "chm-mailbox-fallback")), mailbox.call_args.args[4])
 
     def test_an_unavailable_sender_bridge_falls_back_before_anything_was_sent(self):
         rc, out, mailbox, rpc = self.run_send(daemon_error=ValueError("bridge daemon exited; see /x.log"))
@@ -1660,8 +1427,8 @@ class NativeFirstDispatchTests(unittest.TestCase):
             "events": [{"kind": "submitting", "detail": None}, {"kind": "submitted", "detail": json.dumps({"status": "submitted"})}]}})
         with patch.dict(os.environ, {"CODEX_THREAD_ID": self.who.split(":", 1)[1], "HOME": self.temp.name}, clear=True), \
                 patch.object(bridge, "ensure_daemon", ensure), patch.object(bridge, "check_daemon"), \
-                patch.object(bridge, "rpc", rpc), patch.object(bridge, "backing_peer", return_value="peer-a"), \
-                patch.object(bridge, "mailbox_send", self.mailbox_send), patch.object(bridge, "own_registry", return_value=None), \
+                patch.object(bridge, "rpc", rpc), patch.object(ROUTER, "resolve", return_value="peer-a"), \
+                patch.object(ROUTER, "send", self.mailbox_send), patch.object(bridge, "own_registry", return_value=None), \
                 patch.object(bridge, "sender_envelope", return_value=None), mock.patch("sys.stdout", out):
             rc = bridge.main(["--root", str(self.root), "send", self.target, "--json", "--id", self.mid, "--", "hello"])
         return rc, json.loads(out.getvalue()), rpc
@@ -1943,7 +1710,7 @@ class DaemonVersionTests(unittest.TestCase):
         self.assertIn("retire_handled", message)
         self.assertIn(f"protocol {bridge.DAEMON_PROTOCOL}", message)
         self.assertIn("still work", message)
-        self.assertIn("cctrl bridge stop", message)
+        self.assertIn("chm stop", message)
         self.assertNotIn("needs 2", message)
         self.assertNotIn("Only stop, list, status and inbox", message)
 
@@ -2368,7 +2135,7 @@ class SteerDaemonTests(unittest.TestCase):
         recipient.handle({"actor": "codex:receiver", "action": "ack", "id": mid})
         self.assertEqual([], self.steers, "a receipt never steers")
         self.assertEqual(1, len(self.queues))
-        self.assertTrue(self.queues[0][1].startswith(bridge.RECEIPT_PREFIX))
+        self.assertTrue(self.queues[0][1].startswith(ns.current().receipt_prefix))
         self.assertNotIn("delivery=steer", self.queues[0][1])
 
     # ---- A6 native 14, 15: inbox ----
