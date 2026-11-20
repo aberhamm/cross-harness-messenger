@@ -1,0 +1,103 @@
+# Operating chm
+
+For the guarantees and the retry rules, read [PROTOCOL.md](PROTOCOL.md). This page covers where state lives, the settings, and the day-to-day commands. Module paths are under `src/cross_harness_messenger/`.
+
+## State directories
+
+| What | Where | Notes |
+|---|---|---|
+| State root | `$CHM_STATE_DIR`, else `${XDG_STATE_HOME:-~/.local/state}/chm` (`namespace.py`, `state_root`) | `--root DIR` overrides both. Created mode 0700. Must be owned by you and not a symlink |
+| Ledger | `<root>/ledger.sqlite3` | mode 0600. The one source of truth: messages, events, receipts, daemon protocol rows, steer policy |
+| Per-actor daemon files | `<root>/<key>.sock`, `<key>.lock`, `<key>.log` | `key` is the first 24 hex characters of the SHA-256 of the actor id. The `.log` holds the daemon's stderr |
+| Claude callback sockets | `$CHM_SOCKET_DIR`, else `/tmp/cc-socks-<uid>` | Mirrors Claude Code's own convention. The daemon's endpoint is registered under Claude's config directory (`CLAUDE_CONFIG_DIR`, else `~/.claude`) |
+
+The CLI sets umask 077 on entry. There is no config file.
+
+## Environment variables
+
+Read as `CHM_<NAME>` (`namespace.py`, `env_get`). In the `cctrl` namespace only, `CCTRL_<NAME>` is read as a fallback, so standalone installs never depend on cctrl names.
+
+| Variable | Meaning | Default |
+|---|---|---|
+| `CHM_STATE_DIR` | state root | see above |
+| `CHM_NAMESPACE` | wire and identity naming (`--namespace`) | `chm` |
+| `CHM_CLI` | command shown in hints (`--cli`) | the namespace name |
+| `CHM_FALLBACK` | optional fallback router, `module:Class`, `cctrl`, an entry-point name, or `none` (`--fallback`) | none |
+| `CHM_SOCKET_DIR` | directory for the daemon's Claude callback socket | `/tmp/cc-socks-<uid>` |
+| `CHM_CODEX_BIN` | Codex executable (`--codex-bin`) | discovery |
+| `CHM_CODEX_APP_SERVER_SOCKET` | App Server socket to use | discovery |
+| `CHM_CODEX_APP_SERVER_TRANSPORT` | `websocket` or `jsonl` | `websocket` |
+| `CHM_CODEX_PLATFORM_CANDIDATES` | extra Codex paths, separated by `:` | none |
+| `CHM_CODEX_PROBE_TIMEOUT` | seconds for the `codex --version` probe | 5 |
+| `CHM_CALLER_UMASK` | caller's umask, trusted only while chm itself runs at 077 | unset |
+| `CHM_SESSION_NAME`, `CHM_HARNESS` | display-name and harness claims in the sender envelope, recorded as `claimed:` | unset |
+| `CHM_DOCTOR_TIMEOUT` | seconds for each `doctor` version probe (`--timeout`) | 5 |
+| `CHM_CLAUDE_BIN` | Claude executable for `doctor` | `claude` on PATH |
+| `CHM_CLAUDE_MANAGED_SETTINGS` | path of Claude's managed settings file for `doctor` | the platform path |
+| `CHM_CCTRL_BIN` | the `cctrl` command used by the `cctrl` fallback router | `cctrl` on PATH |
+
+Provider variables chm reads and does not rename: `CLAUDE_CODE_SESSION_ID`, `CODEX_THREAD_ID` (`CODEX_SESSION_ID` as an alias), `CLAUDE_CONFIG_DIR`. chm never copies the environment into the ledger.
+
+## Commands
+
+Global options go before the verb: `--namespace`, `--cli`, `--fallback`, `--codex-bin`, `--root`. Output is one JSON object on stdout. An error prints `{"ok": false, "error": {"code", "message"}}` and exits 1.
+
+| Command | Does |
+|---|---|
+| `chm enable [--accept-steer]` | starts this session's daemon (or returns the running one). Must run inside the session so it inherits the session id |
+| `chm list` | endpoints with protocol, capabilities, `daemon_outdated` and steer policy, plus live local Claude sessions |
+| `chm send TARGET [--id UUID] [--steer] [--name N] [--harness H] [--urgent] -- BODY` | send to `claude:ID` or `codex:ID`. Re-use `--id` to retry safely. `--urgent` is accepted and does nothing |
+| `chm reply ID [--id UUID] [--steer] -- BODY` | correlated reply; also marks the original handled |
+| `chm ack ID` | mark handled, retire the Codex queue copy, send the receipt |
+| `chm status ID [--reconcile]` | the row and its full event history. `--reconcile` is a read-only Codex queue lookup |
+| `chm inbox [--view actionable\|stranded\|history] [--after N] [--limit 1..100]` | read this session's ledger |
+| `chm policy [--steer allow\|off] [--steer-from ACTOR ...]` | show or set your own steer policy |
+| `chm retire --handled [--dry-run]` | retire Codex queue copies of messages you already handled |
+| `chm stop` | stop this session's daemon |
+| `chm mcp` | serve the seven tools over stdio (below) |
+| `chm doctor [--json] [--timeout S]` | check the setup |
+
+## doctor
+
+`chm doctor` is read-only. It prints one line per check and exits 1 if any check fails (`doctor.py`).
+
+| Check | Fails when |
+|---|---|
+| `python` | older than 3.9 |
+| `claude`, `codex` | older than the pinned baseline (Claude 2.1.325, Codex 0.167.0). A newer version passes with a note to re-check. Missing, unparseable or timed-out is a warning |
+| `state_dir` | exists but is not a writable directory, or cannot be created |
+| `daemon` | never fails; reports whether a daemon runs and whether its protocol is outdated |
+| `claude_inbound` | Claude's `crossSessionInbound` is `refuse`. `hold` is a warning (messages wait for an approval prompt and are dropped after 5 minutes); `accept` or unset is ok. Managed settings win over user settings |
+
+## Steering: policy
+
+A recipient chooses whether it can be steered. Default is off, and a steer is then queued instead.
+
+```sh
+chm policy                                  # show
+chm policy --steer allow                    # any sender
+chm policy --steer allow --steer-from codex:THREAD_ID --steer-from claude:SESSION_ID
+chm policy --steer off
+chm enable --accept-steer                   # same as policy --steer allow, at enable time
+```
+
+`--steer-from` replaces the whole allow-list. You can only change your own actor's policy. Even when allowed, a steer needs a message under 60 seconds old, no steer from the same pair in the last 2 minutes, and a Codex app thread that is loaded, idle-free and not waiting on approval. Otherwise it queues and the result says why (`steer_report`).
+
+## retire and stop
+
+- `chm retire --handled` retires the Codex queue copy of every message you handled whose retirement is not final. `--dry-run` lists them and writes nothing. It never ACKs, replies or sends a receipt. Exit code 3 means it finished but some rows errored. Rows with no stored queue identity are skipped and listed: run `chm status ID --reconcile` for them.
+- `chm stop` asks the daemon to remove its own sockets and ownership record. Use it instead of `kill`. If cleanup stays pending, inspect the ledger's `ownership` table; do not kill an unverified pid.
+- Before stopping a daemon that has `held`, `submitting` or `ambiguous` rows, read [bridge-daemon-migration.md](bridge-daemon-migration.md): callbacks for those rows are bound to the old daemon's pid and socket.
+
+## chm mcp
+
+`chm mcp` is a dependency-free stdio MCP server (`mcp.py`). It exposes `native_enable`, `native_list`, `native_send`, `native_reply`, `native_ack`, `native_status` and `native_inbox`, and calls the same code as the CLI in-process. Session identity comes only from the environment of the process that started it. Register it once per client:
+
+```sh
+claude mcp add chm -- chm mcp
+codex mcp add chm -- chm mcp
+```
+
+## Upgrading
+
+A running daemon keeps the old code until you stop it. After upgrading chm, follow [bridge-daemon-migration.md](bridge-daemon-migration.md).
