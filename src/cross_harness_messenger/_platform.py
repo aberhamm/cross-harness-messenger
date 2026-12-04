@@ -8,10 +8,13 @@ format, the WebSocket framing) is portable.
 """
 from __future__ import annotations
 
+import ctypes
+from dataclasses import dataclass
 import os
+from pathlib import Path
 import subprocess
 import sys
-from typing import Optional
+from typing import List, Optional
 
 IS_WINDOWS = sys.platform == "win32"
 
@@ -20,6 +23,61 @@ UNSUPPORTED_MESSAGE = (
     "that Windows does not provide, so this command is not supported on Windows. "
     "`chm --help` and `chm doctor` work; run the bridge on macOS or Linux (or WSL)."
 )
+
+@dataclass(frozen=True)
+class ProcessInfo:
+    pid: int
+    ppid: Optional[int]
+    name: str
+    start: Optional[str]
+    image: Optional[str] = None
+
+
+if IS_WINDOWS:
+    from ctypes import wintypes
+
+    PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+    TH32CS_SNAPPROCESS = 0x00000002
+    INVALID_HANDLE_VALUE = ctypes.c_void_p(-1).value
+    MAX_PATH = 260
+
+    class FILETIME(ctypes.Structure):
+        _fields_ = [("dwLowDateTime", wintypes.DWORD), ("dwHighDateTime", wintypes.DWORD)]
+
+    class PROCESSENTRY32W(ctypes.Structure):
+        _fields_ = [
+            ("dwSize", wintypes.DWORD),
+            ("cntUsage", wintypes.DWORD),
+            ("th32ProcessID", wintypes.DWORD),
+            ("th32DefaultHeapID", ctypes.c_size_t),
+            ("th32ModuleID", wintypes.DWORD),
+            ("cntThreads", wintypes.DWORD),
+            ("th32ParentProcessID", wintypes.DWORD),
+            ("pcPriClassBase", wintypes.LONG),
+            ("dwFlags", wintypes.DWORD),
+            ("szExeFile", wintypes.WCHAR * MAX_PATH),
+        ]
+
+    _kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    _kernel32.OpenProcess.argtypes = (wintypes.DWORD, wintypes.BOOL, wintypes.DWORD)
+    _kernel32.OpenProcess.restype = wintypes.HANDLE
+    _kernel32.CloseHandle.argtypes = (wintypes.HANDLE,)
+    _kernel32.CloseHandle.restype = wintypes.BOOL
+    _kernel32.GetProcessTimes.argtypes = (
+        wintypes.HANDLE, ctypes.POINTER(FILETIME), ctypes.POINTER(FILETIME),
+        ctypes.POINTER(FILETIME), ctypes.POINTER(FILETIME),
+    )
+    _kernel32.GetProcessTimes.restype = wintypes.BOOL
+    _kernel32.QueryFullProcessImageNameW.argtypes = (
+        wintypes.HANDLE, wintypes.DWORD, wintypes.LPWSTR, ctypes.POINTER(wintypes.DWORD),
+    )
+    _kernel32.QueryFullProcessImageNameW.restype = wintypes.BOOL
+    _kernel32.CreateToolhelp32Snapshot.argtypes = (wintypes.DWORD, wintypes.DWORD)
+    _kernel32.CreateToolhelp32Snapshot.restype = wintypes.HANDLE
+    _kernel32.Process32FirstW.argtypes = (wintypes.HANDLE, ctypes.POINTER(PROCESSENTRY32W))
+    _kernel32.Process32FirstW.restype = wintypes.BOOL
+    _kernel32.Process32NextW.argtypes = (wintypes.HANDLE, ctypes.POINTER(PROCESSENTRY32W))
+    _kernel32.Process32NextW.restype = wintypes.BOOL
 
 
 class UnsupportedPlatform(ValueError):
@@ -58,12 +116,11 @@ def try_lock(handle) -> bool:
 def pid_alive(pid: int) -> bool:
     """True when a process with this PID exists (a process we may not signal still counts)."""
     if IS_WINDOWS:
-        import ctypes
-        handle = ctypes.windll.kernel32.OpenProcess(0x1000, False, int(pid))  # PROCESS_QUERY_LIMITED_INFORMATION
+        handle = _kernel32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, int(pid))
         if handle:
-            ctypes.windll.kernel32.CloseHandle(handle)
+            _kernel32.CloseHandle(handle)
             return True
-        return ctypes.windll.kernel32.GetLastError() == 5  # access denied: it exists
+        return ctypes.get_last_error() == 5  # access denied: it exists
     try:
         os.kill(pid, 0)
     except ProcessLookupError:
@@ -73,13 +130,87 @@ def pid_alive(pid: int) -> bool:
     return True
 
 
-def ps_field(pid: int, field: str, timeout: float) -> Optional[str]:
-    """`ps -p PID -o FIELD=` in the C locale and UTC, or None (not found, no ps, Windows)."""
-    if IS_WINDOWS:
+def _windows_process_rows():
+    snapshot = _kernel32.CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0)
+    if snapshot == INVALID_HANDLE_VALUE:
+        return []
+    rows = []
+    try:
+        entry = PROCESSENTRY32W()
+        entry.dwSize = ctypes.sizeof(entry)
+        more = _kernel32.Process32FirstW(snapshot, ctypes.byref(entry))
+        while more:
+            rows.append((int(entry.th32ProcessID), int(entry.th32ParentProcessID), entry.szExeFile))
+            more = _kernel32.Process32NextW(snapshot, ctypes.byref(entry))
+    finally:
+        _kernel32.CloseHandle(snapshot)
+    return rows
+
+
+def _windows_process_details(pid: int):
+    handle = _kernel32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, pid)
+    if not handle:
         return None
     try:
-        result = subprocess.run(["ps", "-p", str(pid), "-o", field + "="], capture_output=True, text=True,
-                                timeout=timeout, env={**os.environ, "LC_ALL": "C", "TZ": "UTC"})
-    except FileNotFoundError:
+        created, exited, kernel, user = FILETIME(), FILETIME(), FILETIME(), FILETIME()
+        start = None
+        if _kernel32.GetProcessTimes(handle, ctypes.byref(created), ctypes.byref(exited),
+                                     ctypes.byref(kernel), ctypes.byref(user)):
+            start = str((created.dwHighDateTime << 32) | created.dwLowDateTime)
+        size = wintypes.DWORD(32768)
+        buffer = ctypes.create_unicode_buffer(size.value)
+        image = buffer.value if _kernel32.QueryFullProcessImageNameW(handle, 0, buffer, ctypes.byref(size)) else None
+        return start, image
+    finally:
+        _kernel32.CloseHandle(handle)
+
+
+def _posix_processes() -> List[ProcessInfo]:
+    try:
+        result = subprocess.run(
+            ["ps", "-A", "-o", "pid=", "-o", "ppid=", "-o", "comm=", "-o", "lstart="],
+            capture_output=True, text=True, timeout=5,
+            env={**os.environ, "LC_ALL": "C", "TZ": "UTC"},
+        )
+    except (FileNotFoundError, subprocess.TimeoutExpired):
+        return []
+    if result.returncode:
+        return []
+    rows = []
+    for line in result.stdout.splitlines():
+        fields = line.split(None, 3)
+        if len(fields) != 4 or not fields[0].isdigit() or not fields[1].isdigit():
+            continue
+        image = fields[2] if "/" in fields[2] else None
+        rows.append(ProcessInfo(int(fields[0]), int(fields[1]), Path(fields[2]).name, fields[3].strip(), image))
+    return rows
+
+
+def list_processes() -> List[ProcessInfo]:
+    """Return a snapshot of the process table."""
+    if not IS_WINDOWS:
+        return _posix_processes()
+    processes = []
+    for pid, ppid, name in _windows_process_rows():
+        details = _windows_process_details(pid)
+        start, image = details if details is not None else (None, None)
+        processes.append(ProcessInfo(pid, ppid, name, start, image))
+    return processes
+
+
+def process_info(pid: int) -> Optional[ProcessInfo]:
+    """Return identity details for *pid*, or None when it no longer exists or cannot be queried."""
+    if not isinstance(pid, int) or isinstance(pid, bool) or pid <= 0:
         return None
-    return result.stdout.strip() if result.returncode == 0 else None
+    if not IS_WINDOWS:
+        return next((row for row in _posix_processes() if row.pid == pid), None)
+    row = next((row for row in _windows_process_rows() if row[0] == pid), None)
+    if row is None:
+        return None
+    details = _windows_process_details(pid)
+    if details is None:
+        return None
+    start, image = details
+    return ProcessInfo(row[0], row[1], row[2], start, image)
+
+

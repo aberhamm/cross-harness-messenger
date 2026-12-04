@@ -24,7 +24,7 @@ import time
 import uuid
 
 from . import namespace as ns
-from ._platform import IS_WINDOWS, pid_alive, ps_field, require_posix, try_lock
+from ._platform import IS_WINDOWS, pid_alive, process_info, require_posix, try_lock
 from .adapters import RouteRefused, UnknownOutcome, configure_fallback, get_fallback
 from .identity import environment_identity, claude_ancestor_identity, session_value
 
@@ -365,7 +365,8 @@ def envelope_from_request(value, who):
 
 
 def start_identity(pid):
-    return ps_field(pid, "lstart", 2)
+    process = process_info(pid)
+    return process.start if process else None
 
 
 def private_dir(path):

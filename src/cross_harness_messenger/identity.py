@@ -9,9 +9,8 @@ import json
 import os
 from pathlib import Path
 import re
-import subprocess
 
-from ._platform import IS_WINDOWS, ps_field
+from ._platform import process_info
 
 
 def session_value(value: str) -> str:
@@ -36,20 +35,16 @@ def environment_identity(env: dict[str, str]) -> dict | None:
 def claude_ancestor_identity(directory: Path) -> dict | None:
     # Read only records for actual ancestors, never a cwd/title or latest-file
     # match. A PID registry is evidence of a session, not authenticated authority.
-    if IS_WINDOWS:
-        return None  # no `ps`; the environment identity variables still work
     pid = os.getppid()
     for _ in range(32):
         if pid <= 1:
             break
-        row = subprocess.run(["ps", "-p", str(pid), "-o", "ppid=", "-o", "comm="],
-                             capture_output=True, text=True, timeout=1)
-        fields = row.stdout.strip().split(None, 1)
-        if row.returncode or len(fields) != 2 or not fields[0].isdigit():
+        process = process_info(pid)
+        if process is None:
             break
-        executable = fields[1]
-        name = Path(executable).name
-        if name in {"claude", "claude.exe"} or "/claude/versions/" in executable:
+        executable = process.image or process.name
+        name = process.name.lower()
+        if name in {"claude", "claude.exe"} or "/claude/versions/" in executable.replace("\\", "/"):
             path = directory / f"{pid}.json"
             if path.is_symlink():
                 raise ValueError("Claude ancestor session registry is a symlink")
@@ -62,13 +57,14 @@ def claude_ancestor_identity(directory: Path) -> dict | None:
                 return None
             if not isinstance(record, dict) or record.get("pid") != pid:
                 raise ValueError("Claude ancestor session registry has a different PID")
-            started = ps_field(pid, "lstart", 1)
             expected = record.get("procStart")
-            if started is None or not isinstance(expected, str) or not expected.strip() or " ".join(started.split()) != " ".join(expected.split()):
+            if process.start is None or not isinstance(expected, str) or not expected or process.start != expected:
                 raise ValueError("Claude ancestor registry process-start identity is missing or stale")
             value = record.get("sessionId")
             if not isinstance(value, str):
                 raise ValueError("Claude ancestor session registry has no sessionId")
             return {"provider": "claude", "session_id": session_value(value), "basis": "ancestor-registry"}
-        pid = int(fields[0])
+        if process.ppid is None:
+            break
+        pid = process.ppid
     return None

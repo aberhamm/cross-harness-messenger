@@ -23,7 +23,7 @@ from urllib.parse import quote, unquote
 import uuid
 
 from .. import namespace as ns
-from .._platform import ps_field, require_posix
+from .._platform import process_info, require_posix
 
 MAX_FRAME = 1024 * 1024
 MAX_RECORD = 256 * 1024
@@ -46,10 +46,8 @@ def config_path(config_dir=None):
 def process_start(pid):
     if not isinstance(pid, int) or isinstance(pid, bool) or pid <= 1:
         return None
-    try:
-        return ps_field(pid, 'lstart', 2) or None
-    except (OSError, subprocess.TimeoutExpired):
-        return None
+    process = process_info(pid)
+    return process.start if process else None
 
 
 def peer_credentials(connection):

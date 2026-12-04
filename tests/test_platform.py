@@ -6,6 +6,8 @@ import os
 from pathlib import Path
 import sys
 import tempfile
+import subprocess
+import time
 import unittest
 from unittest import mock
 
@@ -48,6 +50,33 @@ class LockTests(unittest.TestCase):
     def test_pid_alive(self):
         self.assertTrue(_platform.pid_alive(os.getpid()))
 
+
+
+class ProcessInfoTests(unittest.TestCase):
+    def test_child_process_identity_and_listing(self):
+        child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"])
+        try:
+            first = _platform.process_info(child.pid)
+            second = _platform.process_info(child.pid)
+            self.assertIsNotNone(first)
+            self.assertEqual(child.pid, first.pid)
+            self.assertEqual(os.getpid(), first.ppid)
+            self.assertTrue(first.name)
+            self.assertTrue(first.start)
+            self.assertEqual(first.start, second.start)
+            self.assertIn(child.pid, {process.pid for process in _platform.list_processes()})
+            if sys.platform == "win32":
+                filetime = int(first.start)
+                now_filetime = int((time.time() + 11644473600) * 10_000_000)
+                self.assertLess(abs(filetime - now_filetime), 10 * 10_000_000)
+        finally:
+            child.terminate()
+            child.wait(timeout=10)
+
+    def test_dead_pid_returns_none(self):
+        child = subprocess.Popen([sys.executable, "-c", "pass"])
+        child.wait(timeout=10)
+        self.assertIsNone(_platform.process_info(child.pid))
 
 class UnsupportedPlatformTests(unittest.TestCase):
     def test_require_posix_raises_a_clear_error_on_windows(self):
