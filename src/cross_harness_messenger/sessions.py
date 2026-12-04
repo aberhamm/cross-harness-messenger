@@ -150,7 +150,8 @@ def collect_claude(root: Path, binary: str,
             warnings.append(_warning("claude", f"ignored registry {path.name}: missing sessionId or pid"))
             continue
         current = info(pid)
-        valid = current is not None and isinstance(expected, str) and current.start == expected
+        valid = (current is not None and isinstance(current.start, str) and isinstance(expected, str)
+                 and " ".join(current.start.split()) == " ".join(expected.split()))
         if session_id in rows:
             existing = rows[session_id]
             if valid:
@@ -182,8 +183,6 @@ def _session_id_from_path(path: Path) -> Optional[str]:
 def _header(path: Path) -> Dict[str, Any]:
     if path.is_symlink():
         raise ValueError("refusing symlink")
-    if path.stat().st_size > _MAX_FILE:
-        raise ValueError("file is too large")
     with path.open(encoding="utf-8") as handle:
         line = handle.readline(_MAX_FILE + 1)
     if len(line) > _MAX_FILE:
