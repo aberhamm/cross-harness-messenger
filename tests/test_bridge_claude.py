@@ -46,7 +46,10 @@ class ClaudeTransportTests(unittest.TestCase):
         with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as connection:
             connection.connect(self.endpoint.socket_path)
             for frame in frames:
-                connection.sendall((json.dumps(frame) + '\n').encode())
+                try:
+                    connection.sendall((json.dumps(frame) + '\n').encode())
+                except (BrokenPipeError, ConnectionResetError):
+                    break  # Server already rejected and closed; the rejection is asserted via endpoint.errors.
             if sys.platform == 'darwin':
                 time.sleep(0.15)
             try:
