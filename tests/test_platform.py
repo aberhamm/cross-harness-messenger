@@ -51,7 +51,6 @@ class LockTests(unittest.TestCase):
         self.assertTrue(_platform.pid_alive(os.getpid()))
 
 
-
 class ProcessInfoTests(unittest.TestCase):
     def test_child_process_identity_and_listing(self):
         child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"])
@@ -77,6 +76,20 @@ class ProcessInfoTests(unittest.TestCase):
         child = subprocess.Popen([sys.executable, "-c", "pass"])
         child.wait(timeout=10)
         self.assertIsNone(_platform.process_info(child.pid))
+
+    def test_posix_parser_preserves_start_spacing_and_spaced_command(self):
+        output = "  123   45 Thu Dec  4 10:11:12 2026 /Applications/Visual Studio Code.app/Contents/MacOS/Electron\n"
+        self.assertEqual(
+            [_platform.ProcessInfo(
+                pid=123,
+                ppid=45,
+                name="Electron",
+                start="Thu Dec  4 10:11:12 2026",
+                image="/Applications/Visual Studio Code.app/Contents/MacOS/Electron",
+            )],
+            _platform._parse_posix_processes(output),
+        )
+
 
 class UnsupportedPlatformTests(unittest.TestCase):
     def test_require_posix_raises_a_clear_error_on_windows(self):

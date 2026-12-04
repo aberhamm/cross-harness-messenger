@@ -58,7 +58,8 @@ def claude_ancestor_identity(directory: Path) -> dict | None:
             if not isinstance(record, dict) or record.get("pid") != pid:
                 raise ValueError("Claude ancestor session registry has a different PID")
             expected = record.get("procStart")
-            if process.start is None or not isinstance(expected, str) or not expected or process.start != expected:
+            if (process.start is None or not isinstance(expected, str) or not expected.strip()
+                    or " ".join(process.start.split()) != " ".join(expected.split())):
                 raise ValueError("Claude ancestor registry process-start identity is missing or stale")
             value = record.get("sessionId")
             if not isinstance(value, str):

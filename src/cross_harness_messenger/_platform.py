@@ -8,6 +8,7 @@ format, the WebSocket framing) is portable.
 """
 from __future__ import annotations
 
+import re
 import ctypes
 from dataclasses import dataclass
 import os
@@ -165,25 +166,28 @@ def _windows_process_details(pid: int):
         _kernel32.CloseHandle(handle)
 
 
+def _parse_posix_processes(output: str) -> List[ProcessInfo]:
+    rows = []
+    for line in output.splitlines():
+        match = re.fullmatch(r"\s*(\d+)\s+(\d+)\s+(.{24})\s+(.+)", line)
+        if match is None:
+            continue
+        pid, ppid, start, command = match.groups()
+        image = command if "/" in command else None
+        rows.append(ProcessInfo(int(pid), int(ppid), Path(command).name, start, image))
+    return rows
+
+
 def _posix_processes() -> List[ProcessInfo]:
     try:
         result = subprocess.run(
-            ["ps", "-A", "-o", "pid=", "-o", "ppid=", "-o", "comm=", "-o", "lstart="],
+            ["ps", "-A", "-o", "pid=", "-o", "ppid=", "-o", "lstart=", "-o", "comm="],
             capture_output=True, text=True, timeout=5,
             env={**os.environ, "LC_ALL": "C", "TZ": "UTC"},
         )
     except (FileNotFoundError, subprocess.TimeoutExpired):
         return []
-    if result.returncode:
-        return []
-    rows = []
-    for line in result.stdout.splitlines():
-        fields = line.split(None, 3)
-        if len(fields) != 4 or not fields[0].isdigit() or not fields[1].isdigit():
-            continue
-        image = fields[2] if "/" in fields[2] else None
-        rows.append(ProcessInfo(int(fields[0]), int(fields[1]), Path(fields[2]).name, fields[3].strip(), image))
-    return rows
+    return _parse_posix_processes(result.stdout) if result.returncode == 0 else []
 
 
 def list_processes() -> List[ProcessInfo]:
@@ -199,18 +203,25 @@ def list_processes() -> List[ProcessInfo]:
 
 
 def process_info(pid: int) -> Optional[ProcessInfo]:
-    """Return identity details for *pid*, or None when it no longer exists or cannot be queried."""
+    """Return identity details for *pid*, or None when it no longer exists."""
     if not isinstance(pid, int) or isinstance(pid, bool) or pid <= 0:
         return None
     if not IS_WINDOWS:
-        return next((row for row in _posix_processes() if row.pid == pid), None)
+        try:
+            result = subprocess.run(
+                ["ps", "-p", str(pid), "-o", "pid=", "-o", "ppid=", "-o", "lstart=", "-o", "comm="],
+                capture_output=True, text=True, timeout=2,
+                env={**os.environ, "LC_ALL": "C", "TZ": "UTC"},
+            )
+        except (FileNotFoundError, subprocess.TimeoutExpired):
+            return None
+        rows = _parse_posix_processes(result.stdout) if result.returncode == 0 else []
+        return rows[0] if rows else None
     row = next((row for row in _windows_process_rows() if row[0] == pid), None)
     if row is None:
         return None
     details = _windows_process_details(pid)
-    if details is None:
-        return None
-    start, image = details
+    start, image = details if details is not None else (None, None)
     return ProcessInfo(row[0], row[1], row[2], start, image)
 
 
