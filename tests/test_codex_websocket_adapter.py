@@ -25,6 +25,9 @@ while True:
 accept=base64.b64encode(hashlib.sha1((headers['sec-websocket-key']+'258EAFA5-E914-47DA-95CA-C5AB0DC85B11').encode()).digest()).decode()
 if os.environ.get('WS_TEST_MODE') == 'bad-accept': accept='invalid'
 w.write(('HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: '+accept+'\r\n\r\n').encode()); w.flush()
+
+if sys.platform == "win32":
+    raise unittest.SkipTest("POSIX-only: needs sh stubs, Unix sockets, file modes or umask (see README, Windows)")
 def send(value):
     data=json.dumps(value).encode(); n=len(data)
     w.write(b'\x81'+(bytes([n]) if n<126 else b'\x7e'+struct.pack('!H',n))+data); w.flush()

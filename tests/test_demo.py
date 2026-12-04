@@ -6,6 +6,9 @@ import unittest
 
 ROOT = Path(__file__).resolve().parents[1]
 
+if sys.platform == "win32":
+    raise unittest.SkipTest("POSIX-only: needs sh stubs, Unix sockets, file modes or umask (see README, Windows)")
+
 
 class DemoTests(unittest.TestCase):
     def test_crash_and_retry_demo_passes(self):

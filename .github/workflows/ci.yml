@@ -22,7 +22,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-15]
+        os: [ubuntu-latest, macos-15]  # Windows has its own job below: the bridge is POSIX-only
         python: ["3.9", "3.13"]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -35,6 +35,25 @@ jobs:
         run: python -m unittest discover -s tests -v
       - name: crash-and-retry demo (fake App Server, exits non-zero on any duplicate)
         run: python demo/crash_retry.py
+
+  test-windows:
+    name: test (windows-latest, py3.12)
+    runs-on: windows-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+      - name: unit tests (POSIX-only modules skip themselves with a reason)
+        run: python -m unittest discover -s tests -v
+      - name: package installs and the CLI starts
+        run: |
+          python -m pip install .
+          chm --help
+          chm doctor
 
   lint:
     name: lint

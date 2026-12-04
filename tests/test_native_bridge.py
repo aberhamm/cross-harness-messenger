@@ -25,6 +25,9 @@ from fake_router import FakeRouter
 
 ROUTER = FakeRouter()
 
+if sys.platform == "win32":
+    raise unittest.SkipTest("POSIX-only: needs sh stubs, Unix sockets, file modes or umask (see README, Windows)")
+
 
 def setUpModule():
     adapters.set_fallback(ROUTER)

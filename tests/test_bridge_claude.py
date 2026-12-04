@@ -18,6 +18,9 @@ SRC = Path(__file__).resolve().parents[1] / 'src'
 sys.path.insert(0, str(SRC))
 from cross_harness_messenger.transports import claude as bc
 
+if sys.platform == "win32":
+    raise unittest.SkipTest("POSIX-only: needs sh stubs, Unix sockets, file modes or umask (see README, Windows)")
+
 
 class ClaudeTransportTests(unittest.TestCase):
     def setUp(self):

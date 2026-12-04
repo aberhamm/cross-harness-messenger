@@ -71,6 +71,21 @@ pipx install git+https://github.com/aberhamm/cross-harness-messenger
 
 PyPI (`pipx install cross-harness-messenger`) comes later. Requires Python 3.9 or newer. There are no runtime dependencies.
 
+## Windows
+
+```powershell
+pip install git+https://github.com/aberhamm/cross-harness-messenger
+chm --help
+chm doctor
+```
+
+The package installs and imports on Windows, and CI runs its portable tests on `windows-latest`. Today that is all that is supported:
+
+- **Works:** `chm --help`, `chm doctor` (it adds a `platform` warning), importing the library, the wire format and WebSocket framing, and the portable tests in `tests/test_platform.py` and `tests/test_codex_websocket.py`.
+- **Does not work:** every bridge verb (`enable`, `send`, `reply`, `ack`, `status`, `list`, `inbox`, `policy`, `retire`, `stop`, and `chm mcp` tool calls). The daemon, the Claude transport (a private Unix socket with peer-credential checks) and the Codex App Server proxy (select on pipes, process groups) need POSIX. These commands print a one-line JSON error with code `unsupported-platform` and exit 1; they do not traceback. Use macOS, Linux or WSL for the bridge.
+- **Not run on Windows:** the shell-stub based tests (they skip there, with a reason), and the crash-and-retry demo.
+- State directory on Windows: `%LOCALAPPDATA%\chm` (override with `CHM_STATE_DIR`).
+
 ## Five-minute quick-start
 
 **Not yet validated live.** These steps are written from the code and the findings docs. They have not been run end to end on real Claude and Codex sessions. The demo below is the part that has been run.
@@ -131,7 +146,7 @@ PASS: crash, restart, retry: 1 delivery, 0 duplicates.
 
 - Local machine only; Claude Code and Codex only; macOS is the supported platform.
 - **Linux:** the CI matrix includes ubuntu-latest, but it has not run yet, and the Claude transport has only been read for Linux portability, not run. Linux is not yet supported. Process identity uses `ps -o lstart=`, which needs procps `ps` (not BusyBox).
-- Windows is not supported (POSIX sockets, `fcntl`).
+- Windows: the bridge does not run there yet; see [Windows](#windows).
 - The Claude transport relies on an undocumented, version-pinned socket protocol. See `chm doctor` and [docs/findings/](docs/findings/).
 - Python 3.9 is the floor. Tests have run on 3.9.6 and 3.15.2 locally; CI will add 3.13.
 - Messages are limited to 512 KiB of UTF-8 text; a native frame to Claude is limited to 1 MiB.

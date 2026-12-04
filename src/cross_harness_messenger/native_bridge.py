@@ -8,7 +8,6 @@ from __future__ import annotations
 
 import argparse
 import contextlib
-import fcntl
 import hashlib
 import json
 import os
@@ -25,6 +24,7 @@ import time
 import uuid
 
 from . import namespace as ns
+from ._platform import IS_WINDOWS, pid_alive, ps_field, require_posix, try_lock
 from .adapters import RouteRefused, UnknownOutcome, configure_fallback, get_fallback
 from .identity import environment_identity, claude_ancestor_identity, session_value
 
@@ -365,15 +365,14 @@ def envelope_from_request(value, who):
 
 
 def start_identity(pid):
-    result = subprocess.run(["ps", "-p", str(pid), "-o", "lstart="],
-                            env={**os.environ, "LC_ALL": "C", "TZ": "UTC"},
-                            capture_output=True, text=True, timeout=2)
-    return result.stdout.strip() if result.returncode == 0 else None
+    return ps_field(pid, "lstart", 2)
 
 
 def private_dir(path):
     path.mkdir(mode=0o700, parents=True, exist_ok=True)
-    if path.is_symlink() or path.stat().st_uid != os.getuid() or path.stat().st_mode & 0o077:
+    if path.is_symlink():
+        raise ValueError(f"bridge directory must not be a symlink: {path}")
+    if not IS_WINDOWS and (path.stat().st_uid != os.getuid() or path.stat().st_mode & 0o077):
         raise ValueError(f"bridge directory must be owned by you with mode 0700: {path}")
 
 
@@ -474,11 +473,7 @@ class Store:
             if current == row["started"]:
                 continue
             if current is None:
-                try:
-                    os.kill(row["pid"], 0)
-                except ProcessLookupError:
-                    pass
-                else:
+                if pid_alive(row["pid"]):
                     raise ValueError("cannot establish exited bridge process identity; cleanup deferred")
             unresolved = []
             for resource in json.loads(row["resources"]):
@@ -814,6 +809,7 @@ def read_packet(conn, limit=LIMIT):
 
 
 def rpc(endpoint, request):
+    require_posix()
     with socket.socket(socket.AF_UNIX) as conn:
         conn.settimeout(45)
         conn.connect(endpoint["socket"])
@@ -1206,13 +1202,12 @@ class Daemon:
             return
 
     def run(self):
+        require_posix()
         os.umask(0o077)
         # flock is held for the daemon lifetime. Never unlink it: another
         # contender may already have the same inode open.
         with self.lock_path.open("a+") as lock:
-            try:
-                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            except BlockingIOError:
+            if not try_lock(lock):
                 return
             self.store.clean_exited(self.who)
             if self.control_path.exists():
@@ -1344,6 +1339,7 @@ def check_daemon(row, action):
 
 
 def ensure_daemon(store, who):
+    require_posix()
     row = store.endpoint(who)
     if row:
         return row
@@ -1450,6 +1446,7 @@ def main(argv=None):
         if args.codex_bin:
             os.environ["CHM_CODEX_BIN"] = args.codex_bin
         configure_fallback(args.fallback)
+        require_posix()
         store = Store(args.root or ns.current().state_root())
         if args.command in ("mcp", "doctor"):
             parser.error(f"`{args.command}` is run through the `chm` command, not this module")

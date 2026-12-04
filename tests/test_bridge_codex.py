@@ -11,6 +11,9 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 from cross_harness_messenger.transports import codex as bridge_codex
 from cross_harness_messenger.codex.app_server import AdapterError, AppServerClient, Runtime, EXIT_SERVER_ERROR, EXIT_EOF
 
+if sys.platform == "win32":
+    raise unittest.SkipTest("POSIX-only: needs sh stubs, Unix sockets, file modes or umask (see README, Windows)")
+
 
 def item(client="attempt", text="hello", queue_id="queued-1"):
     return {"id": queue_id, "clientUserMessageId": client,

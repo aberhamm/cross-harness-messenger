@@ -21,6 +21,7 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 from . import namespace as ns
+from ._platform import IS_WINDOWS
 
 PYTHON_MIN = (3, 9)
 CLAUDE_BASELINE = (2, 1, 325)
@@ -216,6 +217,10 @@ def run_checks(timeout: float = DEFAULT_TIMEOUT, root: Optional[Path] = None) ->
         check_daemon(state_root),
         check_inbound(),
     ]
+    if IS_WINDOWS:
+        checks.insert(1, _check("platform", "warn", "Windows: `chm doctor`, `chm --help` and the library import work; "
+                                "the messaging bridge itself (daemon, Claude socket, Codex proxy) is not supported",
+                                "run the bridge on macOS, Linux or WSL"))
     tools_missing = all(c["status"] == "warn" and "not found" in c["summary"] for c in checks if c["id"] in ("claude", "codex"))
     report: Dict[str, Any] = {"ok": not any(c["status"] == "fail" for c in checks), "checks": checks}
     if tools_missing:

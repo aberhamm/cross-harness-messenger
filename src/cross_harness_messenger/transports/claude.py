@@ -23,6 +23,7 @@ from urllib.parse import quote, unquote
 import uuid
 
 from .. import namespace as ns
+from .._platform import ps_field, require_posix
 
 MAX_FRAME = 1024 * 1024
 MAX_RECORD = 256 * 1024
@@ -46,10 +47,7 @@ def process_start(pid):
     if not isinstance(pid, int) or isinstance(pid, bool) or pid <= 1:
         return None
     try:
-        result = subprocess.run(['ps', '-o', 'lstart=', '-p', str(pid)],
-                                capture_output=True, text=True, timeout=2,
-                                env={**os.environ, 'LC_ALL': 'C', 'TZ': 'UTC'}, check=False)
-        return result.stdout.strip() if result.returncode == 0 and result.stdout.strip() else None
+        return ps_field(pid, 'lstart', 2) or None
     except (OSError, subprocess.TimeoutExpired):
         return None
 
@@ -207,6 +205,7 @@ class ClaudeEndpoint:
             raise ValueError('Bridge name must honestly identify the bridge (chm- or cctrl- prefix)')
         if not ns.is_registry_session(session_id):
             raise ValueError('Use a bridge-specific chm-bridge- (or cctrl-bridge-) session identity')
+        require_posix()
         self.name, self.session_id, self.callback = name, session_id, callback
         self.config_dir = config_path(config_dir).absolute()
         location = Path(socket_dir or f'/tmp/cc-socks-{os.getuid()}').absolute()

@@ -15,6 +15,9 @@ from cross_harness_messenger.mcp import McpError, NATIVE_TOOLS, Server
 EXPECTED = ["native_ack", "native_enable", "native_inbox", "native_list", "native_reply", "native_send",
             "native_status"]
 
+if sys.platform == "win32":
+    raise unittest.SkipTest("POSIX-only: needs sh stubs, Unix sockets, file modes or umask (see README, Windows)")
+
 
 def tool(name):
     return next(t for t in NATIVE_TOOLS if t["name"] == name)

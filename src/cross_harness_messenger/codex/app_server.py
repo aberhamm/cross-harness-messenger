@@ -25,6 +25,7 @@ from typing import Any, Callable, Mapping, Sequence
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from .. import namespace as ns
+from .._platform import IS_WINDOWS, UNSUPPORTED_MESSAGE
 from .websocket import WebSocket, ProtocolError
 
 
@@ -232,7 +233,7 @@ def discover_runtime(
         try:
             release = current.resolve(strict=True)
             release.relative_to((package_root / "releases").resolve())
-            metadata = json.loads((release / "codex-package.json").read_text())
+            metadata = json.loads((release / "codex-package.json").read_text(encoding="utf-8"))
             entry = metadata["entrypoint"]
             if metadata.get("layoutVersion") != 1 or metadata.get("variant") != "codex" or not isinstance(entry, str):
                 raise ValueError("unsupported managed package metadata")
@@ -363,6 +364,8 @@ class AppServerClient:
         command = [self.runtime.executable, "app-server", "proxy"]
         if self.socket_path:
             command.extend(["--sock", self.socket_path])
+        if IS_WINDOWS:
+            raise AdapterError(EXIT_CONNECT, "connect", UNSUPPORTED_MESSAGE)
         try:
             self.process = subprocess.Popen(
                 command,

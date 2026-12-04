@@ -12,6 +12,9 @@ sys.path.insert(0, str(ROOT / "src"))
 from cross_harness_messenger import doctor
 from cross_harness_messenger import native_bridge as bridge
 
+if sys.platform == "win32":
+    raise unittest.SkipTest("POSIX-only: needs sh stubs, Unix sockets, file modes or umask (see README, Windows)")
+
 
 class DoctorCase(unittest.TestCase):
     def setUp(self):

@@ -20,6 +20,9 @@ from cross_harness_messenger.codex import app_server
 from cross_harness_messenger.fallbacks.cctrl import CctrlMailboxFallback
 from fake_router import FakeRouter
 
+if sys.platform == "win32":
+    raise unittest.SkipTest("POSIX-only: needs sh stubs, Unix sockets, file modes or umask (see README, Windows)")
+
 
 class UseNamespace:
     """Restore the process-wide namespace and fallback after each test."""

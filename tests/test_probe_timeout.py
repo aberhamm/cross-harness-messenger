@@ -12,6 +12,9 @@ from cross_harness_messenger.codex.app_server import AdapterError, discover_runt
 
 SLOW = "#!/bin/sh\nsleep 1\necho codex-cli 0.167.0\n"
 
+if sys.platform == "win32":
+    raise unittest.SkipTest("POSIX-only: needs sh stubs, Unix sockets, file modes or umask (see README, Windows)")
+
 
 class ProbeTimeoutTests(unittest.TestCase):
     def test_default_is_five_seconds(self):

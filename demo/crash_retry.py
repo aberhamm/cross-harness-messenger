@@ -186,6 +186,9 @@ def run(work):
 
 
 def main():
+    if sys.platform == "win32":
+        say("SKIP: the demo needs the POSIX bridge (Unix sockets); it does not run on Windows.")
+        return 0
     work = Path(tempfile.mkdtemp(prefix="chm-demo-", dir="/tmp"))
     try:
         run(work)

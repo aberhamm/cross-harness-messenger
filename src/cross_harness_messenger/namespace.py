@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import os
 import re
+import sys
 from pathlib import Path
 from typing import Mapping, Optional
 
@@ -63,7 +64,10 @@ class Namespace:
             return Path(explicit)
         if self.legacy_env:
             return Path.home() / ".local/state/cctrl/native-bridge"
-        base = env.get("XDG_STATE_HOME") or str(Path.home() / ".local/state")
+        base = env.get("XDG_STATE_HOME")
+        if not base and sys.platform == "win32":
+            base = env.get("LOCALAPPDATA")
+        base = base or str(Path.home() / ".local/state")
         return Path(base) / "chm"
 
 

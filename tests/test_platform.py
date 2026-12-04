@@ -1,0 +1,96 @@
+"""Portable checks (they run on Windows too): imports, locks, unsupported-platform errors, state paths."""
+import io
+import contextlib
+import json
+import os
+from pathlib import Path
+import sys
+import tempfile
+import unittest
+from unittest import mock
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "src"))
+from cross_harness_messenger import _platform, cli, doctor, namespace as ns
+from cross_harness_messenger import native_bridge
+
+
+class ImportTests(unittest.TestCase):
+    def test_every_module_imports(self):
+        import importlib
+        for name in ("adapters", "cli", "doctor", "identity", "mcp", "namespace", "native_bridge",
+                     "codex.app_server", "codex.websocket", "transports.claude", "transports.codex",
+                     "fallbacks.cctrl"):
+            importlib.import_module("cross_harness_messenger." + name)
+
+    def test_single_version_source(self):
+        import cross_harness_messenger as pkg
+        from cross_harness_messenger import mcp
+        self.assertEqual("0.1.0", pkg.__version__)
+        self.assertEqual(pkg.__version__, mcp.SERVER_VERSION)
+
+
+class LockTests(unittest.TestCase):
+    def test_second_holder_is_refused_until_the_first_closes(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "lock"
+            first = path.open("a+")
+            second = path.open("a+")
+            try:
+                self.assertTrue(_platform.try_lock(first))
+                self.assertFalse(_platform.try_lock(second))
+                first.close()
+                self.assertTrue(_platform.try_lock(second))
+            finally:
+                first.close()
+                second.close()
+
+    def test_pid_alive(self):
+        self.assertTrue(_platform.pid_alive(os.getpid()))
+
+
+class UnsupportedPlatformTests(unittest.TestCase):
+    def test_require_posix_raises_a_clear_error_on_windows(self):
+        with mock.patch.object(_platform, "IS_WINDOWS", True):
+            with self.assertRaises(_platform.UnsupportedPlatform) as caught:
+                _platform.require_posix()
+        self.assertEqual("unsupported-platform", caught.exception.code)
+        self.assertIn("not supported on Windows", str(caught.exception))
+
+    def test_bridge_verbs_print_json_error_not_a_traceback_on_windows(self):
+        out = io.StringIO()
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.object(_platform, "IS_WINDOWS", True), \
+                contextlib.redirect_stdout(out):
+            code = native_bridge.main(["--root", tmp, "list"])
+        self.assertEqual(1, code)
+        error = json.loads(out.getvalue())["error"]
+        self.assertEqual("unsupported-platform", error["code"])
+
+    def test_help_and_doctor_work_everywhere(self):
+        with contextlib.redirect_stdout(io.StringIO()), self.assertRaises(SystemExit) as caught:
+            cli.main(["--help"])
+        self.assertEqual(0, caught.exception.code)
+        report = doctor.run_checks(timeout=5)
+        self.assertIn("python", [c["id"] for c in report["checks"]])
+
+    def test_doctor_warns_about_the_platform_on_windows(self):
+        with mock.patch.object(doctor, "IS_WINDOWS", True):
+            report = doctor.run_checks(timeout=5)
+        platform = [c for c in report["checks"] if c["id"] == "platform"]
+        self.assertEqual("warn", platform[0]["status"])
+
+
+class StatePathTests(unittest.TestCase):
+    def test_state_root_prefers_explicit_then_xdg(self):
+        space = ns.Namespace("chm")
+        self.assertEqual(Path("/x"), space.state_root({"CHM_STATE_DIR": "/x"}))
+        self.assertEqual(Path("/s") / "chm", space.state_root({"XDG_STATE_HOME": "/s"}))
+
+    def test_state_root_uses_localappdata_on_windows(self):
+        with mock.patch.object(sys, "platform", "win32"):
+            root = ns.Namespace("chm").state_root({"LOCALAPPDATA": "C:/LocalState"})
+        self.assertEqual(Path("C:/LocalState") / "chm", root)
+
+
+if __name__ == "__main__":
+    unittest.main()
