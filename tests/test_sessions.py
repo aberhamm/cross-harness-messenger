@@ -23,6 +23,7 @@ class SessionsCase(unittest.TestCase):
         self.root = Path(self.temp.name)
         self.claude = self.root / "claude"
         self.omp = self.root / "omp"
+        self.state = self.root / "state"
         self.bin = self.root / "bin"
         self.bin.mkdir()
         self.now = dt.datetime(2026, 1, 2, 3, 4, tzinfo=dt.timezone.utc)
@@ -78,9 +79,10 @@ class SessionsCase(unittest.TestCase):
         return ProcessInfo(pid, 1, "claude.exe", start)
 
     def collect(self, claude_bin, omp_bin, lookup=lambda pid: None, processes=lambda: []):
-        return sessions.collect(
-            claude_root=self.claude, omp_root=self.omp, claude_bin=claude_bin,
-            omp_bin=omp_bin, process_lookup=lookup, process_lister=processes, now=self.now)
+        with mock.patch.dict(os.environ, {"CHM_STATE_DIR": str(self.state)}):
+            return sessions.collect(
+                claude_root=self.claude, omp_root=self.omp, claude_bin=claude_bin,
+                omp_bin=omp_bin, process_lookup=lookup, process_lister=processes, now=self.now)
 
     def test_agents_and_registry_merge_without_socket_path(self):
         self.registry(41, "alpha", "100", cwd="C:/registry", status="waiting",
@@ -182,9 +184,10 @@ class SessionsCase(unittest.TestCase):
         def processes():
             return [ProcessInfo(80, 1, "omp.exe", "1"), ProcessInfo(81, 80, "omp.exe", "2")]
 
-        report = sessions.collect(claude_root=self.claude, omp_root=self.omp, claude_bin=claude,
-                                  omp_bin=omp, include_all=True, process_lister=processes,
-                                  process_lookup=lambda pid: None, now=self.now)
+        with mock.patch.dict(os.environ, {"CHM_STATE_DIR": str(self.state)}):
+            report = sessions.collect(claude_root=self.claude, omp_root=self.omp, claude_bin=claude,
+                                      omp_bin=omp, include_all=True, process_lister=processes,
+                                      process_lookup=lambda pid: None, now=self.now)
         states = {row["provider_task_id"]: row["lifecycle_state"] for row in report["sessions"]}
         self.assertEqual({"ended": "ended", "held": "live"}, states)
         self.assertFalse(any("does not match" in warning["message"] for warning in report["warnings"]))

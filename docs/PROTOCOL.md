@@ -161,5 +161,5 @@ A router is used only for a Codex to Claude send where native delivery was impos
 - Ledger events are written after the provider call returns. A crash between the provider call and the event leaves the row at `submitting`, which the daemon never replays; it appears in the `stranded` view and `status --reconcile` can resolve it for Codex. For Claude there is no reconcile: ask the recipient.
 - Incoming Claude status frames pass through a bounded in-memory queue of 256 (`Daemon.__init__`). A frame arriving when it is full is dropped and recorded as an endpoint error, so a row may stay at an older status.
 - Delivery to Claude is `submitted` (a socket write). It is not proof the recipient saw or admitted it.
-- OMP acceptance is `submitted`, not handled. Same-id retries are durably deduplicated in the ledger and also suppressed by the live extension. A lost endpoint reply is `ambiguous` and never replayed blind.
+- OMP acceptance is `submitted`, not handled. Delivery is queued as OMP's documented `nextTurn`, so it never steers work already streaming. Same-id retries are durably deduplicated in the ledger and also suppressed by the live extension. A lost endpoint reply is `ambiguous` and never replayed blind.
 - Stale OMP registry records are labelled `stale-registry`; discovery does not delete them.

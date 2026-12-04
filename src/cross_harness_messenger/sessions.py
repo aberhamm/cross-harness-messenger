@@ -281,7 +281,7 @@ def collect_omp(root: Path, binary: str, days: int, include_all: bool,
     warnings: List[Dict[str, str]] = []
     candidates = _omp_candidates(root, days, now, warnings)
     extension: Dict[str, Dict[str, Any]] = {}
-    directory = registry_dir(Path(os.environ.get("CHM_STATE_DIR")) if os.environ.get("CHM_STATE_DIR") else None)
+    directory = registry_dir()
     try:
         paths = list(directory.glob("*.json")) if directory.is_dir() else []
     except OSError as exc:

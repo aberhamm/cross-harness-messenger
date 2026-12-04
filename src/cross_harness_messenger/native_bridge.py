@@ -847,7 +847,8 @@ class Daemon:
         self.control_path = store.root / (key + (".pipe" if IS_WINDOWS else ".sock"))
         self.lock_path = store.root / (key + ".lock")
         if IS_WINDOWS:
-            self.control_name = rf"\\.\pipe\chm-{key}"
+            namespace = re.sub(r"[^a-z0-9]", "", ns.current().name)
+            self.control_name = rf"\\.\pipe\{namespace}-{key}"
             self.native = _NoNative()
         else:
             from .transports.claude import ClaudeEndpoint
@@ -1236,44 +1237,51 @@ class Daemon:
         self.store.root.mkdir(parents=True, exist_ok=True)
         auth_path = self.store.root / (hashlib.sha256(self.who.encode()).hexdigest()[:24] + ".auth")
         authkey = secrets.token_bytes(32)
-        auth_path.write_text(authkey.hex(), encoding="ascii")
-        listener = Listener(self.control_name, family="AF_PIPE", authkey=authkey)
-        started = start_identity(os.getpid())
-        if not started:
-            listener.close()
-            auth_path.unlink(missing_ok=True)
-            raise ValueError("cannot establish bridge process-start identity")
-        with self.store.db() as db:
-            db.execute("INSERT OR REPLACE INTO endpoint_protocol VALUES (?,?,?,?,?)",
-                       (self.who, os.getpid(), started, DAEMON_PROTOCOL, json.dumps(list(DAEMON_CAPABILITIES))))
-            db.execute("INSERT OR REPLACE INTO endpoints VALUES (?,?,?,?,?,?,?)",
-                       (self.who, os.getpid(), started, self.control_name + "|" + str(auth_path), None, None, self.cwd))
+        temporary = auth_path.with_name(auth_path.name + f".{os.getpid()}.tmp")
         try:
-            while not self.stopping.is_set():
-                connection = listener.accept()
-                try:
-                    request = connection.recv()
-                    try:
-                        value = {"ok": True, "data": self.handle(request)}
-                    except Exception as exc:
-                        value = {"ok": False, "error": {"code": getattr(exc, "code", "bridge-error"), "message": str(exc)}}
-                    connection.send(value)
-                finally:
-                    connection.close()
+            temporary.write_text(authkey.hex(), encoding="ascii")
+            os.chmod(temporary, 0o600)
+            os.replace(temporary, auth_path)
         finally:
-            listener.close()
-            auth_path.unlink(missing_ok=True)
+            temporary.unlink(missing_ok=True)
+        with self.lock_path.open("a+") as lock:
+            if not try_lock(lock):
+                return
+            listener = Listener(self.control_name, family="AF_PIPE", authkey=authkey)
+            started = start_identity(os.getpid())
+            if not started:
+                listener.close()
+                auth_path.unlink(missing_ok=True)
+                raise ValueError("cannot establish bridge process-start identity")
             with self.store.db() as db:
-                db.execute("DELETE FROM endpoints WHERE actor=? AND pid=?", (self.who, os.getpid()))
-                db.execute("DELETE FROM endpoint_protocol WHERE actor=? AND pid=?", (self.who, os.getpid()))
-
+                db.execute("INSERT OR REPLACE INTO endpoint_protocol VALUES (?,?,?,?,?)",
+                           (self.who, os.getpid(), started, DAEMON_PROTOCOL, json.dumps(list(DAEMON_CAPABILITIES))))
+                db.execute("INSERT OR REPLACE INTO endpoints VALUES (?,?,?,?,?,?,?)",
+                           (self.who, os.getpid(), started, self.control_name + "|" + str(auth_path), None, None, self.cwd))
+            try:
+                while not self.stopping.is_set():
+                    connection = listener.accept()
+                    try:
+                        request = connection.recv()
+                        try:
+                            value = {"ok": True, "data": self.handle(request)}
+                        except Exception as exc:
+                            value = {"ok": False, "error": {"code": getattr(exc, "code", "bridge-error"), "message": str(exc)}}
+                        connection.send(value)
+                    finally:
+                        connection.close()
+            finally:
+                listener.close()
+                auth_path.unlink(missing_ok=True)
+                with self.store.db() as db:
+                    db.execute("DELETE FROM endpoints WHERE actor=? AND pid=?", (self.who, os.getpid()))
+                    db.execute("DELETE FROM endpoint_protocol WHERE actor=? AND pid=?", (self.who, os.getpid()))
     def run(self):
         if IS_WINDOWS:
             return self.run_windows()
-        if not IS_WINDOWS:
-            from ._platform import require_posix
-            require_posix()
-            os.umask(0o077)
+        from ._platform import require_posix
+        require_posix()
+        os.umask(0o077)
         # flock is held for the daemon lifetime. Never unlink it: another
         # contender may already have the same inode open.
         with self.lock_path.open("a+") as lock:
