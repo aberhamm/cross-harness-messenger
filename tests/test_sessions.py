@@ -154,6 +154,21 @@ class SessionsCase(unittest.TestCase):
         self.assertEqual(("older", "C:/older", None),
                          (row["provider_task_id"], row["cwd"], row["title"]))
 
+    def test_subagent_transcripts_are_not_sessions(self):
+        parent = self.transcript("parent")
+        child = parent.parent / parent.stem / "Helper.jsonl"
+        child.parent.mkdir()
+        child.write_text(json.dumps({"type": "session", "version": 3, "id": "child",
+                                     "timestamp": "2026-01-02T01:05:00Z"}) + "\n", encoding="utf-8")
+        claude = self.executable("claude", {"agents --json --all": []})
+        omp = self.executable("omp", {
+            "session lease --json -- parent": {"held": ["parent"], "unknown": []},
+            "collab list --json": {"hosts": []},
+        })
+        report = self.collect(claude, omp, processes=lambda: [ProcessInfo(9, 1, "omp.exe", "1")])
+        self.assertEqual(["parent"], [row["provider_task_id"] for row in report["sessions"]])
+        self.assertEqual([], report["warnings"])
+
     def test_all_includes_ended_and_worker_child_is_excluded_from_count(self):
         self.transcript("held")
         self.transcript("ended")

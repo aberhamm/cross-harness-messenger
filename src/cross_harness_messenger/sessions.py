@@ -240,7 +240,9 @@ def _omp_candidates(root: Path, days: int, now: dt.datetime,
     cutoff = now.timestamp() - days * 86400
     sessions_dir = root / "agent" / "sessions"
     if sessions_dir.is_dir():
-        for path in sessions_dir.rglob("*.jsonl"):
+        # Top-level sessions only: `<encoded-cwd>/<stem>.jsonl`. Subagent transcripts live one level
+        # deeper (`<encoded-cwd>/<stem>/<Agent>.jsonl`), hold their own leases, and share the parent's process.
+        for path in sessions_dir.glob("*/*.jsonl"):
             try:
                 stat = path.stat()
                 if stat.st_mtime < cutoff:
