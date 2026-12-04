@@ -84,6 +84,71 @@ class SessionsCase(unittest.TestCase):
                 claude_root=self.claude, omp_root=self.omp, claude_bin=claude_bin,
                 omp_bin=omp_bin, process_lookup=lookup, process_lister=processes, now=self.now)
 
+    def omp_registry(self, pid, session_id, start, *, busy=False):
+        directory = self.state / "omp" / "sessions"
+        directory.mkdir(parents=True, exist_ok=True)
+        path = directory / f"{pid}.json"
+        path.write_text(json.dumps({
+            "version": 1, "pid": pid, "process_start": start, "session_id": session_id,
+            "session_file": str(self.transcript(session_id)), "cwd": "C:/extension",
+            "title": "Extension title", "model": "provider/model", "busy": busy,
+            "endpoint": "synthetic", "secret_file": str(directory / f"{pid}.secret.json"),
+        }), encoding="utf-8")
+        return path
+
+    def test_omp_extension_registry_busy_idle_and_high_confidence(self):
+        self.omp_registry(61, "busy-extension", "100", busy=True)
+        self.omp_registry(62, "idle-extension", "200", busy=False)
+        claude = self.executable("claude", {"agents --json --all": []})
+        omp = self.executable("omp", {
+            "session lease --json -- busy-extension idle-extension": {"held": [], "unknown": []},
+            "collab list --json": {"hosts": []},
+        })
+        starts = {61: "100", 62: "200"}
+        rows = {row["provider_task_id"]: row for row in self.collect(
+            claude, omp, lambda pid: ProcessInfo(pid, 1, "omp.exe", starts.get(pid)))["sessions"]}
+        self.assertEqual(("extension", "busy", "high"),
+                         (rows["busy-extension"]["status_source"], rows["busy-extension"]["status"], rows["busy-extension"]["confidence"]))
+        self.assertEqual(("extension", "idle", "high"),
+                         (rows["idle-extension"]["status_source"], rows["idle-extension"]["status"], rows["idle-extension"]["confidence"]))
+
+    def test_omp_stale_extension_registry_is_labelled_and_retained(self):
+        path = self.omp_registry(63, "stale-extension", "old")
+        claude = self.executable("claude", {"agents --json --all": []})
+        omp = self.executable("omp", {
+            "session lease --json -- stale-extension": {"held": [], "unknown": ["stale-extension"]},
+            "collab list --json": {"hosts": []},
+        })
+        row = self.collect(claude, omp, lambda pid: ProcessInfo(pid, 1, "omp.exe", "new"))["sessions"][0]
+        self.assertEqual(("stale-registry", "extension", "dead", "high"),
+                         (row["status"], row["status_source"], row["lifecycle_state"], row["confidence"]))
+        self.assertTrue(path.exists())
+
+    def test_omp_extension_and_subagent_transcript_produce_one_row(self):
+        self.omp_registry(64, "parent-extension", "100")
+        parent = self.transcript("parent-extension")
+        child = parent.parent / parent.stem / "Helper.jsonl"
+        child.parent.mkdir()
+        child.write_text(json.dumps({"type": "session", "id": "child"}) + "\n", encoding="utf-8")
+        claude = self.executable("claude", {"agents --json --all": []})
+        omp = self.executable("omp", {
+            "session lease --json -- parent-extension": {"held": [], "unknown": []},
+            "collab list --json": {"hosts": []},
+        })
+        rows = self.collect(claude, omp, lambda pid: ProcessInfo(pid, 1, "omp.exe", "100"))["sessions"]
+        self.assertEqual(["parent-extension"], [row["provider_task_id"] for row in rows])
+
+    def test_omp_without_extension_record_falls_back_to_lease(self):
+        self.transcript("lease-only")
+        claude = self.executable("claude", {"agents --json --all": []})
+        omp = self.executable("omp", {
+            "session lease --json -- lease-only": {"held": ["lease-only"], "unknown": []},
+            "collab list --json": {"hosts": []},
+        })
+        row = self.collect(claude, omp)["sessions"][0]
+        self.assertEqual(("lease", "unknown", "high"),
+                         (row["status_source"], row["status"], row["confidence"]))
+
     def test_agents_and_registry_merge_without_socket_path(self):
         self.registry(41, "alpha", "100", cwd="C:/registry", status="waiting",
                       startedAt=1767315840000, messagingSocketPath="synthetic-secret-pipe")

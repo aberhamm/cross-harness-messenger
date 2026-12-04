@@ -4,7 +4,9 @@ from pathlib import Path
 import tempfile
 import unittest
 from unittest import mock
+import uuid
 
+from cross_harness_messenger import native_bridge as bridge
 from cross_harness_messenger._platform import ProcessInfo
 from cross_harness_messenger.transports import omp
 
@@ -66,6 +68,61 @@ class OmpTransportTests(unittest.TestCase):
             self.assertEqual("submitted", omp.deliver("session-7", body, "00000000-0000-4000-8000-000000000010", self.root)["status"])
         self.assertGreater(len(captured[0]), 65536)
         self.assertEqual(body, json.loads(captured[0])["text"])
+
+
+class OmpLedgerTests(OmpTransportTests):
+    def setUp(self):
+        super().setUp()
+        self.store = bridge.Store(self.root)
+        self.sender = bridge.Daemon.__new__(bridge.Daemon)
+        self.sender.store, self.sender.who = self.store, "codex:sender"
+        self.accepted = set()
+        self.deliveries = []
+
+    def exchange(self, endpoint, packet):
+        request = json.loads(packet)
+        duplicate = request["client_id"] in self.accepted
+        if not duplicate:
+            self.accepted.add(request["client_id"])
+            self.deliveries.append(request["text"])
+        return json.dumps({"ok": True, "status": "submitted", "duplicate": duplicate}).encode()
+
+    def send(self, mid, exchange=None):
+        current = ProcessInfo(7, 1, "omp.exe", "100")
+        with mock.patch.object(omp, "process_info", return_value=current), \
+                mock.patch.object(omp, "_exchange", exchange or self.exchange):
+            return self.sender.send("omp:session-7", "synthetic work", mid=mid)
+
+    def test_omp_duplicate_id_reuses_ledger_and_endpoint_delivery(self):
+        mid = str(uuid.uuid4())
+        first = self.send(mid)
+        again = self.send(mid)
+        self.assertEqual(first, again)
+        self.assertEqual(1, len(self.deliveries))
+        self.assertEqual({mid}, self.accepted)
+
+    def test_omp_ambiguous_retry_is_not_replayed(self):
+        mid = str(uuid.uuid4())
+        calls = []
+        def broken(endpoint, packet):
+            calls.append(json.loads(packet)["client_id"])
+            raise OSError("reply lost")
+        self.assertEqual("ambiguous", self.send(mid, broken)["status"])
+        self.assertEqual("ambiguous", self.send(mid, lambda *_: self.fail("ambiguous OMP send replayed"))["status"])
+        self.assertEqual([mid], calls)
+
+    def test_omp_recipient_ack_is_idempotent(self):
+        mid = str(uuid.uuid4())
+        original = self.send(mid)
+        recipient = bridge.Daemon.__new__(bridge.Daemon)
+        recipient.store, recipient.who = self.store, "omp:session-7"
+        receipts = []
+        recipient.deliver = lambda target, body, rid: (receipts.append((target, body, rid)) or {"status": "queued"})
+        result = recipient.handle({"actor": recipient.who, "action": "ack", "id": mid})
+        recipient.handle({"actor": recipient.who, "action": "ack", "id": mid})
+        self.assertEqual(("submitted", True), (original["status"], result["handled"]))
+        self.assertEqual(1, len(receipts))
+        self.assertEqual("codex:sender", receipts[0][0])
 
 
 if __name__ == "__main__":
