@@ -1,0 +1,142 @@
+"""OMP extension endpoint discovery and authenticated local delivery."""
+from __future__ import annotations
+
+import datetime as dt
+import json
+from pathlib import Path
+import socket
+import sys
+from typing import Any, Dict, Optional
+
+from .. import namespace as ns
+from .._platform import process_info
+
+_MAX_RECORD = 64 * 1024
+_MAX_REPLY = 1024 * 1024
+
+
+def _read_private(path: Path) -> Dict[str, Any]:
+    if path.is_symlink() or path.stat().st_size > _MAX_RECORD:
+        raise ValueError("OMP endpoint metadata is unsafe or too large")
+    if sys.platform != "win32" and path.stat().st_mode & 0o077:
+        raise ValueError("OMP endpoint metadata is not owner-only")
+    value = json.loads(path.read_text(encoding="utf-8"))
+    if not isinstance(value, dict):
+        raise ValueError("OMP endpoint metadata is not an object")
+    return value
+
+
+def registry_dir(root: Optional[Path] = None) -> Path:
+    return Path(root or ns.current().state_root()) / "omp" / "sessions"
+
+
+def process_matches(current: Any, record: Dict[str, Any]) -> bool:
+    expected = record.get("process_start")
+    if current is None or not isinstance(current.start, str):
+        return False
+    if isinstance(expected, str) and " ".join(current.start.split()) == " ".join(expected.split()):
+        return True
+    approximate = record.get("process_started_at")
+    if not isinstance(approximate, str):
+        return False
+    try:
+        observed = dt.datetime.fromisoformat(approximate.replace("Z", "+00:00")).timestamp()
+        if sys.platform == "win32":
+            actual = (int(current.start) - 116444736000000000) / 10_000_000
+        else:
+            actual = dt.datetime.strptime(current.start, "%a %b %d %H:%M:%S %Y").replace(tzinfo=dt.timezone.utc).timestamp()
+        return abs(actual - observed) < 2
+    except (ValueError, OverflowError):
+        return False
+
+def endpoint_record(session_id: str, root: Optional[Path] = None) -> Dict[str, Any]:
+    matches = []
+    directory = registry_dir(root)
+    if directory.is_dir():
+        for path in directory.glob("*.json"):
+            try:
+                record = _read_private(path)
+            except (OSError, ValueError, json.JSONDecodeError):
+                continue
+            if record.get("session_id") == session_id:
+                matches.append(record)
+    if len(matches) != 1:
+        raise ValueError("OMP extension endpoint is unavailable or ambiguous; nothing submitted")
+    record = matches[0]
+    pid = record.get("pid")
+    current = process_info(pid) if isinstance(pid, int) and not isinstance(pid, bool) else None
+    if not process_matches(current, record):
+        raise ValueError("OMP extension endpoint is stale; nothing submitted")
+    return record
+
+
+def _exchange_windows(endpoint: str, packet: bytes) -> bytes:
+    import ctypes
+    from ctypes import wintypes
+
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    create_file = kernel32.CreateFileW
+    create_file.argtypes = [wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD, wintypes.LPVOID,
+                            wintypes.DWORD, wintypes.DWORD, wintypes.HANDLE]
+    create_file.restype = wintypes.HANDLE
+    handle = create_file(endpoint, 0xC0000000, 0, None, 3, 0, None)
+    if handle == wintypes.HANDLE(-1).value:
+        raise OSError(ctypes.get_last_error(), "could not open OMP named pipe")
+    try:
+        written = wintypes.DWORD()
+        if not kernel32.WriteFile(handle, packet, len(packet), ctypes.byref(written), None):
+            raise OSError(ctypes.get_last_error(), "could not write OMP named pipe")
+        chunks = bytearray()
+        buffer = ctypes.create_string_buffer(65536)
+        while b"\n" not in chunks:
+            count = wintypes.DWORD()
+            ok = kernel32.ReadFile(handle, buffer, len(buffer), ctypes.byref(count), None)
+            if count.value:
+                chunks.extend(buffer.raw[:count.value])
+            if not ok:
+                error = ctypes.get_last_error()
+                if error != 234:  # ERROR_MORE_DATA
+                    raise OSError(error, "could not read OMP named pipe")
+            if len(chunks) > _MAX_REPLY:
+                raise ValueError("OMP endpoint reply is too large")
+        return bytes(chunks).split(b"\n", 1)[0]
+    finally:
+        kernel32.CloseHandle(handle)
+
+
+def _exchange(endpoint: str, packet: bytes) -> bytes:
+    if sys.platform == "win32":
+        return _exchange_windows(endpoint, packet)
+    with socket.socket(socket.AF_UNIX) as connection:
+        connection.settimeout(10)
+        connection.connect(endpoint)
+        connection.sendall(packet)
+        chunks = bytearray()
+        while b"\n" not in chunks:
+            block = connection.recv(65536)
+            if not block:
+                raise ValueError("incomplete OMP endpoint reply")
+            chunks.extend(block)
+            if len(chunks) > _MAX_REPLY:
+                raise ValueError("OMP endpoint reply is too large")
+        return bytes(chunks).split(b"\n", 1)[0]
+
+
+def deliver(session_id: str, text: str, client_id: str, root: Optional[Path] = None) -> Dict[str, Any]:
+    record = endpoint_record(session_id, root)
+    secret_path = Path(str(record.get("secret_file") or ""))
+    secret = _read_private(secret_path).get("secret")
+    if not isinstance(secret, str) or not secret:
+        raise ValueError("OMP endpoint authentication is unavailable; nothing submitted")
+    request = json.dumps({"version": 1, "secret": secret, "client_id": client_id, "text": text},
+                         ensure_ascii=False).encode("utf-8") + b"\n"
+    try:
+        response = json.loads(_exchange(str(record["endpoint"]), request))
+    except (OSError, ValueError, KeyError, json.JSONDecodeError) as exc:
+        return {"status": "ambiguous", "reason": str(exc), "method": "omp-extension"}
+    if not isinstance(response, dict):
+        return {"status": "ambiguous", "reason": "invalid OMP endpoint reply", "method": "omp-extension"}
+    if response.get("ok") is True and response.get("status") in {"submitted", "accepted"}:
+        return {"status": "submitted", "method": "omp-extension", "duplicate": bool(response.get("duplicate"))}
+    return {"status": "failed", "reason": str(response.get("error") or "OMP endpoint refused delivery"),
+            "method": "omp-extension"}

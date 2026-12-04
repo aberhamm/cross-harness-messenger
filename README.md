@@ -1,6 +1,6 @@
 # cross-harness-messenger (chm)
 
-Reliable, auditable, admission-gated messaging between Claude Code and Codex sessions.
+Reliable, auditable messaging between Claude Code, Codex and OMP sessions.
 
 Status: pre-release (0.x). Local machine only. Not yet published.
 
@@ -33,8 +33,7 @@ Confirmed by reading the competitors' source on 2026-11-20 (raysonmeng/agent-bri
 ## Where it is weaker
 
 - **Local machine only.** No network transport, no cross-machine messaging.
-- **Claude Code and Codex only.** No other agent.
-- **Depends on an undocumented Claude socket.** Claude delivery uses Claude Code's cross-session socket protocol, which is not a documented public interface. chm is pinned to the versions it was tested on: Claude Code 2.1.325 and Codex 0.167.0. `chm doctor` fails on an older version and flags a newer one for re-checking. A Claude update can break delivery until chm is updated.
+- **Claude transport is version-pinned.** Claude delivery uses an undocumented socket protocol. OMP delivery uses the documented extension API.
 - **Codex steering reaches app threads only.** `--steer` works on a Codex thread loaded in the shared App Server. A tmux or CLI Codex always queues.
 - **Control frames can drop.** See the queue overflow row above. A dropped Claude status frame means a row can stay at an older status; the message itself is safe in the ledger.
 
@@ -79,12 +78,11 @@ chm --help
 chm doctor
 ```
 
-The package installs and imports on Windows, and CI runs its portable tests on `windows-latest`.
+The package installs and imports on Windows, and CI runs portable tests on `windows-latest`.
 
-- **Works:** `chm --help`, `chm doctor`, and read-only `chm sessions`; importing the library; the wire format and WebSocket framing; and portable tests.
-- **Does not work:** bridge verbs (`enable`, `send`, `reply`, `ack`, `status`, `list`, `inbox`, `policy`, `retire`, `stop`, and `chm mcp` tool calls). They print a one-line `unsupported-platform` JSON error and exit 1. Run the bridge on macOS or Linux. WSL does not bridge native Windows sessions: its Unix sockets cannot reach native `claude.exe` named pipes or validate Windows PIDs.
-- **Not run on Windows:** POSIX-only tests and the crash-and-retry demo.
-- State directory on Windows: `%LOCALAPPDATA%\chm` (override with `CHM_STATE_DIR`).
+- **Works:** OMP extension delivery and bridge control, `chm sessions`, help and doctor.
+- **Does not work:** sending to a `claude:` recipient. Claude's native Windows transport is not implemented and returns `unsupported-platform`. WSL cannot reach native Windows sessions.
+- State directory: `%LOCALAPPDATA%\chm` (override with `CHM_STATE_DIR`).
 
 ## Discover sessions
 
@@ -97,6 +95,12 @@ chm sessions --json --days 30 --claude-bin /path/to/claude --omp-bin /path/to/om
 ```
 
 Claude discovery merges `claude agents --json --all` with its PID registry, validating registry rows against process start identity. OMP discovery checks recent transcript and terminal breadcrumbs against `omp session lease`, and uses Collab status where available. The default transcript window is 14 days; `--all` also includes ended OMP candidates. A missing or failed provider is reported in `warnings` while the other provider still returns rows. `CLAUDE_CONFIG_DIR` selects the Claude root; `CHM_OMP_DIR` selects the OMP root.
+
+### Install the OMP extension
+
+Copy `extensions/omp/chm.ts` to `~/.omp/agent/extensions/chm.ts` (on PowerShell: `New-Item -ItemType Directory -Force ~/.omp/agent/extensions; Copy-Item extensions/omp/chm.ts ~/.omp/agent/extensions/chm.ts`). Restart OMP; already-running sessions do not load newly installed extensions. For a one-off test use `omp -e extensions/omp/chm.ts`.
+
+The extension registers only top-level sessions, writes metadata under chm's state directory, and owns an authenticated named pipe (Windows) or Unix socket. `chm sessions --json` reports `status_source: "extension"` and `busy`/`idle`. Address it as `omp:SESSION_ID`; Claude and Codex may send to OMP. OMP may send to Codex and OMP. OMP-to-Claude remains unavailable on Windows.
 
 ## Five-minute quick-start
 
@@ -156,13 +160,13 @@ PASS: crash, restart, retry: 1 delivery, 0 duplicates.
 
 ## Limitations
 
-- Local machine only; Claude Code and Codex only; macOS is the supported platform.
-- **Linux:** the CI matrix includes ubuntu-latest, but it has not run yet, and the Claude transport has only been read for Linux portability, not run. Linux is not yet supported. Process identity uses `ps -o lstart=`, which needs procps `ps` (not BusyBox).
-- Windows: the bridge does not run there yet; see [Windows](#windows).
+- Local machine only.
+- OMP requires the bundled extension and OMP 19.x. Existing sessions pick it up only after restart.
+- **Linux:** process identity uses procps `ps`; Linux transport has CI coverage but limited live verification.
+- On Windows, Claude recipients remain unsupported; OMP recipients work.
 - The Claude transport relies on an undocumented, version-pinned socket protocol. See `chm doctor` and [docs/findings/](docs/findings/).
-- Python 3.9 is the floor. Tests have run on 3.9.6 and 3.15.2 locally; CI will add 3.13.
+- Python 3.9 is the floor.
 - Messages are limited to 512 KiB of UTF-8 text; a native frame to Claude is limited to 1 MiB.
-- No hooks are installed and no config file is read. Setup is the two `mcp add` commands above.
 
 ## More
 

@@ -13,6 +13,7 @@ import sys
 from typing import Any, Callable, Dict, Iterable, List, Optional, Sequence, Tuple
 
 from ._platform import ProcessInfo, list_processes, process_info
+from .transports.omp import process_matches, registry_dir
 
 _MAX_FILE = 1024 * 1024
 _ACTIONS = {
@@ -275,9 +276,35 @@ def _top_level_omp(processes: Iterable[ProcessInfo]) -> int:
 
 
 def collect_omp(root: Path, binary: str, days: int, include_all: bool,
-                processes: Callable[[], List[ProcessInfo]], now: dt.datetime) -> Tuple[List[Dict[str, Any]], List[Dict[str, str]]]:
+                processes: Callable[[], List[ProcessInfo]], now: dt.datetime,
+                info: Callable[[int], Optional[ProcessInfo]] = process_info) -> Tuple[List[Dict[str, Any]], List[Dict[str, str]]]:
     warnings: List[Dict[str, str]] = []
     candidates = _omp_candidates(root, days, now, warnings)
+    extension: Dict[str, Dict[str, Any]] = {}
+    directory = registry_dir(Path(os.environ.get("CHM_STATE_DIR")) if os.environ.get("CHM_STATE_DIR") else None)
+    try:
+        paths = list(directory.glob("*.json")) if directory.is_dir() else []
+    except OSError as exc:
+        warnings.append(_warning("omp", f"could not list extension registry: {exc}"))
+        paths = []
+    for path in paths:
+        if path.name.endswith(".secret.json"):
+            continue
+        try:
+            record = _read_small(path)
+            if not isinstance(record, dict):
+                raise ValueError("record is not an object")
+            session_id, pid = _text(record.get("session_id")), _integer(record.get("pid"))
+            if not session_id or pid is None:
+                raise ValueError("missing session_id or pid")
+            extension[session_id] = {**record, "valid": process_matches(info(pid), record)}
+            candidate = candidates.setdefault(session_id, {})
+            candidate["cwd"] = _text(record.get("cwd")) or candidate.get("cwd")
+            candidate["transcript"] = _text(record.get("session_file")) or candidate.get("transcript")
+            candidate["title"] = _text(record.get("title")) or candidate.get("title")
+            candidate["started_at"] = _timestamp(record.get("started_at")) or candidate.get("started_at")
+        except (OSError, ValueError, json.JSONDecodeError) as exc:
+            warnings.append(_warning("omp", f"ignored extension registry {path.name}: {exc}"))
     ids = sorted(candidates)
     held: set[str] = set()
     if ids:
@@ -300,22 +327,29 @@ def collect_omp(root: Path, binary: str, days: int, include_all: bool,
                     hosts[session_id] = host
     rows: List[Dict[str, Any]] = []
     for session_id, candidate in candidates.items():
-        live = session_id in held
-        if not live and not include_all:
+        record = extension.get(session_id)
+        live = bool(record and record["valid"]) or session_id in held
+        if not live and not include_all and not record:
             continue
         host = hosts.get(session_id, {})
         busy = host.get("busy")
-        if live and isinstance(busy, bool):
-            status, source = ("busy" if busy else "idle"), "collab"
+        if record:
+            valid = bool(record["valid"])
+            status = ("busy" if record.get("busy") else "idle") if valid else "stale-registry"
+            source = "extension"
+            lifecycle = "live" if valid else "dead"
+            confidence = "high"
+        elif live and isinstance(busy, bool):
+            status, source, lifecycle, confidence = ("busy" if busy else "idle"), "collab", "live", "high"
         elif live:
-            status, source = "unknown", "lease"
+            status, source, lifecycle, confidence = "unknown", "lease", "live", "high"
         else:
-            status, source = "ended", "lease"
+            status, source, lifecycle, confidence = "ended", "lease", "ended", "medium"
         rows.append(_row(
-            "omp", session_id, cwd=_text(host.get("cwd")) or candidate.get("cwd"),
-            name=_text(host.get("name") or host.get("model")), title=candidate.get("title"),
-            pid=_integer(host.get("pid")), status=status, status_source=source,
-            lifecycle_state="live" if live else "ended", confidence="high" if live else "medium",
+            "omp", session_id, cwd=_text(record.get("cwd")) if record else (_text(host.get("cwd")) or candidate.get("cwd")),
+            name=_text(record.get("model")) if record else _text(host.get("name") or host.get("model")), title=candidate.get("title"),
+            pid=_integer(record.get("pid")) if record else _integer(host.get("pid")), status=status, status_source=source,
+            lifecycle_state=lifecycle, confidence=confidence,
             transcript=candidate.get("transcript"), started_at=candidate.get("started_at"),
             last_activity_at=candidate.get("last_activity_at")))
     try:
@@ -340,7 +374,7 @@ def collect(*, claude_root: Optional[Path] = None, omp_root: Optional[Path] = No
     rows: List[Dict[str, Any]] = []
     warnings: List[Dict[str, str]] = []
     claude_rows, claude_warnings = collect_claude(claude_dir, claude_bin, process_lookup)
-    omp_rows, omp_warnings = collect_omp(omp_dir, omp_bin, days, include_all, process_lister, instant)
+    omp_rows, omp_warnings = collect_omp(omp_dir, omp_bin, days, include_all, process_lister, instant, process_lookup)
     rows.extend(claude_rows)
     rows.extend(omp_rows)
     warnings.extend(claude_warnings)

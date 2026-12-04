@@ -6,10 +6,11 @@ For the guarantees and the retry rules, read [PROTOCOL.md](PROTOCOL.md). This pa
 
 | What | Where | Notes |
 |---|---|---|
-| State root | `$CHM_STATE_DIR`, else `${XDG_STATE_HOME:-~/.local/state}/chm` (`namespace.py`, `state_root`) | `--root DIR` overrides both. Created mode 0700. Must be owned by you and not a symlink |
-| Ledger | `<root>/ledger.sqlite3` | mode 0600. The one source of truth: messages, events, receipts, daemon protocol rows, steer policy |
-| Per-actor daemon files | `<root>/<key>.sock`, `<key>.lock`, `<key>.log` | `key` is the first 24 hex characters of the SHA-256 of the actor id. The `.log` holds the daemon's stderr |
-| Claude callback sockets | `$CHM_SOCKET_DIR`, else `/tmp/cc-socks-<uid>` | Mirrors Claude Code's own convention. The daemon's endpoint is registered under Claude's config directory (`CLAUDE_CONFIG_DIR`, else `~/.claude`) |
+| State root | `$CHM_STATE_DIR`, else `${XDG_STATE_HOME:-~/.local/state}/chm`; on Windows `%LOCALAPPDATA%\chm` (`namespace.py`, `state_root`) | `--root DIR` overrides both. Created private to the user |
+| Ledger | `<root>/ledger.sqlite3` | mode 0600 on POSIX. The source of truth for messages and events |
+| Per-actor daemon files | `<root>/<key>.sock`/Windows named pipe, `<key>.lock`, `<key>.log` | `key` is the first 24 hex characters of SHA-256(actor) |
+| OMP registry | `<root>/omp/sessions/` | Public session metadata and separate private endpoint secrets |
+| Claude callback sockets | `$CHM_SOCKET_DIR`, else `/tmp/cc-socks-<uid>` | POSIX only; Windows Claude transport remains unsupported |
 
 The CLI sets umask 077 on entry. There is no config file.
 
@@ -36,7 +37,7 @@ Read as `CHM_<NAME>` (`namespace.py`, `env_get`). In the `cctrl` namespace only,
 | `CHM_CLAUDE_MANAGED_SETTINGS` | path of Claude's managed settings file for `doctor` | the platform path |
 | `CHM_CCTRL_BIN` | the `cctrl` command used by the `cctrl` fallback router | `cctrl` on PATH |
 
-Provider variables chm reads and does not rename: `CLAUDE_CODE_SESSION_ID`, `CODEX_THREAD_ID` (`CODEX_SESSION_ID` as an alias), `CLAUDE_CONFIG_DIR`. chm never copies the environment into the ledger.
+Provider variables chm reads and does not rename: `CLAUDE_CODE_SESSION_ID`, `CODEX_THREAD_ID` (`CODEX_SESSION_ID` as an alias), `CLAUDE_CONFIG_DIR`. The OMP extension publishes `CHM_OMP_SESSION_ID` for child commands. chm never copies the environment into the ledger.
 
 ## Commands
 
@@ -46,7 +47,7 @@ Global options go before the verb: `--namespace`, `--cli`, `--fallback`, `--code
 |---|---|
 | `chm enable [--accept-steer]` | starts this session's daemon (or returns the running one). Must run inside the session so it inherits the session id |
 | `chm list` | endpoints with protocol, capabilities, `daemon_outdated` and steer policy, plus live local Claude sessions |
-| `chm send TARGET [--id UUID] [--steer] [--name N] [--harness H] [--urgent] -- BODY` | send to `claude:ID` or `codex:ID`. Re-use `--id` to retry safely. `--urgent` is accepted and does nothing |
+| `chm send TARGET [--id UUID] [--steer] [--name N] [--harness H] [--urgent] -- BODY` | send to `claude:ID`, `codex:ID` or `omp:ID`. Re-use `--id` to retry safely |
 | `chm reply ID [--id UUID] [--steer] -- BODY` | correlated reply; also marks the original handled |
 | `chm ack ID` | mark handled, retire the Codex queue copy, send the receipt |
 | `chm status ID [--reconcile]` | the row and its full event history. `--reconcile` is a read-only Codex queue lookup |
@@ -88,6 +89,8 @@ chm enable --accept-steer                   # same as policy --steer allow, at e
 - `chm retire --handled` retires the Codex queue copy of every message you handled whose retirement is not final. `--dry-run` lists them and writes nothing. It never ACKs, replies or sends a receipt. Exit code 3 means it finished but some rows errored. Rows with no stored queue identity are skipped and listed: run `chm status ID --reconcile` for them.
 - `chm stop` asks the daemon to remove its own sockets and ownership record. Use it instead of `kill`. If cleanup stays pending, inspect the ledger's `ownership` table; do not kill an unverified pid.
 - Before stopping a daemon that has `held`, `submitting` or `ambiguous` rows, read [bridge-daemon-migration.md](bridge-daemon-migration.md): callbacks for those rows are bound to the old daemon's pid and socket.
+
+On Windows the per-session daemon uses a current-user authenticated named pipe for CLI control. OMP delivery is available; a `claude:` recipient still fails with `unsupported-platform`. The OMP endpoint has its own random secret in a separate private file and accepts a transfer as `submitted`; that is not proof the recipient handled it.
 
 ## chm mcp
 

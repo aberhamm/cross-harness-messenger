@@ -2,15 +2,15 @@
 
 How chm moves, records and reconciles a message. Everything here is read from the code; module paths are under `src/cross_harness_messenger/`. The provider wire formats it depends on are in [findings/](findings/).
 
-Wire formats are version-pinned to Claude Code 2.1.325 and Codex 0.167.0 (`doctor.py`, `CLAUDE_BASELINE`, `CODEX_BASELINE`).
+Claude and Codex wire formats are version-pinned; OMP uses the documented OMP 19.x extension API.
 
 ## 1. Actors and addressing
 
-An actor is `claude:SESSION_ID` or `codex:THREAD_ID` (`native_bridge.py`, `actor()`, `ACTOR_PATTERN`). The id is 1 to 160 characters of letters, digits, `.`, `_`, `-` (`identity.py`, `session_value`).
+An actor is `claude:SESSION_ID`, `codex:THREAD_ID`, or `omp:SESSION_ID` (`native_bridge.py`, `actor()`, `ACTOR_PATTERN`). The id is 1 to 160 characters of letters, digits, `.`, `_`, `-`.
 
-A caller's own actor comes only from its environment: `CLAUDE_CODE_SESSION_ID`, or `CODEX_THREAD_ID` (`CODEX_SESSION_ID` is an alias), or the session record of a Claude ancestor process (`identity.py`, `environment_identity`, `claude_ancestor_identity`). Both providers set at once is an error. The identity is a claim recorded with basis `environment-claimed` or `ancestor-registry`. It is not authenticated. A tool call cannot supply another actor's id (`mcp.py` rejects `as` and `from`).
+A caller's actor comes from `CLAUDE_CODE_SESSION_ID`, `CODEX_THREAD_ID`/`CODEX_SESSION_ID`, or `CHM_OMP_SESSION_ID`; Claude ancestor registry lookup is the fallback. Multiple provider claims are an error. The OMP extension obtains the id from `ctx.sessionManager.getSessionId()` and publishes it to child commands. These are claims, not authentication.
 
-Directions: Claude to Codex, Codex to Claude, Codex to Codex. Claude to Claude is refused: use Claude's own `SendMessage` so its admission modes stay intact (`native_bridge.py`, `Daemon.send`).
+Directions: Claude to Codex or OMP; Codex to Claude, Codex or OMP; OMP to Codex or OMP. Claude-to-Claude is refused in favor of Claude `SendMessage`. OMP-to-Claude remains refused on Windows because the Claude Windows transport is unsupported.
 
 ## 2. Message ids
 
@@ -146,6 +146,7 @@ The CLI and daemon talk over a Unix socket in the state directory, one JSON obje
 | To Claude | Claude Code's independent-session Unix socket. A frame `{"msgV":1,"type":"user","message":{...},"priority":"next"}` after an `auth` frame with the recipient's peer token. Peer pid, uid and start time are checked before writing. The sender is a bridge-owned endpoint registered under a `chm-` name so Claude can identify it | `transports/claude.py` |
 | From Claude | Status control frames `peer_message_status` (`held`, `denied`, `expired`, `delivered`, `refused`, `dropped`); `delivered` is stored as `released`. The daemon accepts one only from the pid and socket it sent to | `transports/claude.py`, `Daemon.incoming_message` |
 | To Codex | App Server `thread/queue/add` (queue) and `turn/steer` (steer, with `expectedTurnId`) over a WebSocket through `codex app-server proxy`, or JSONL | `transports/codex.py`, `codex/app_server.py`, `codex/websocket.py` |
+| To OMP | Authenticated extension endpoint: named pipe on Windows, Unix socket elsewhere. The extension calls `pi.sendUserMessage(..., { attribution: "agent" })`. `submitted` means OMP accepted the transfer, not that the model handled it | `transports/omp.py`, `extensions/omp/chm.ts` |
 
 Claude's own `crossSessionInbound` setting decides whether an incoming message is admitted, held for a prompt or refused. `chm doctor` reads it.
 
@@ -160,3 +161,5 @@ A router is used only for a Codex to Claude send where native delivery was impos
 - Ledger events are written after the provider call returns. A crash between the provider call and the event leaves the row at `submitting`, which the daemon never replays; it appears in the `stranded` view and `status --reconcile` can resolve it for Codex. For Claude there is no reconcile: ask the recipient.
 - Incoming Claude status frames pass through a bounded in-memory queue of 256 (`Daemon.__init__`). A frame arriving when it is full is dropped and recorded as an endpoint error, so a row may stay at an older status.
 - Delivery to Claude is `submitted` (a socket write). It is not proof the recipient saw or admitted it.
+- OMP acceptance is `submitted`, not handled. Same-id retries are durably deduplicated in the ledger and also suppressed by the live extension. A lost endpoint reply is `ambiguous` and never replayed blind.
+- Stale OMP registry records are labelled `stale-registry`; discovery does not delete them.

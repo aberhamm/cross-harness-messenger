@@ -15,6 +15,7 @@ import re
 from pathlib import Path
 import queue
 import signal
+import secrets
 import socket
 import sqlite3
 import subprocess
@@ -24,7 +25,7 @@ import time
 import uuid
 
 from . import namespace as ns
-from ._platform import IS_WINDOWS, pid_alive, process_info, require_posix, try_lock
+from ._platform import IS_WINDOWS, UnsupportedPlatform, pid_alive, process_info, try_lock
 from .adapters import RouteRefused, UnknownOutcome, configure_fallback, get_fallback
 from .identity import environment_identity, claude_ancestor_identity, session_value
 
@@ -116,7 +117,7 @@ def native_first(who, target):
     The mailbox is only a fallback, taken when native delivery is impossible
     before anything is sent (see unsent_reason and fallback_to_mailbox).
     """
-    return who.startswith("codex:") and target.startswith("claude:")
+    return who.startswith(("codex:", "claude:")) and target.startswith("omp:") or (who.startswith("codex:") and target.startswith("claude:"))
 
 
 # Native states that mean the message may be, or is, in the recipient's hands.
@@ -233,8 +234,8 @@ def route_to_mailbox(store, who, recipient, body, mid=None):
 
 
 def actor(provider, session):
-    if provider not in {"claude", "codex"}:
-        raise ValueError("provider must be claude or codex")
+    if provider not in {"claude", "codex", "omp"}:
+        raise ValueError("provider must be claude, codex or omp")
     return provider + ":" + session_value(session)
 
 
@@ -243,7 +244,7 @@ def own_identity():
     if value is None and os.environ.get("CLAUDECODE"):
         value = claude_ancestor_identity(Path(os.environ.get("CLAUDE_CONFIG_DIR", str(Path.home() / ".claude"))) / "sessions")
     if not value:
-        raise ValueError("no actual provider session ID; set CODEX_THREAD_ID or CLAUDE_CODE_SESSION_ID to your own native session ID")
+        raise ValueError("no actual provider session ID; set CODEX_THREAD_ID, CLAUDE_CODE_SESSION_ID or CHM_OMP_SESSION_ID to your own native session ID")
     return value
 
 
@@ -754,7 +755,7 @@ def steer_summary(row):
 
 STEER_NOTE = ("steering reaches only Codex app threads that the app-server has loaded and that accept direct input; "
               "a tmux or CLI Codex target always queues")
-ACTOR_PATTERN = re.compile(r"^(codex|claude):[^\s:]+$")
+ACTOR_PATTERN = re.compile(r"^(codex|claude|omp):[^\s:]+$")
 
 
 def steer_report(row):
@@ -810,7 +811,13 @@ def read_packet(conn, limit=LIMIT):
 
 
 def rpc(endpoint, request):
-    require_posix()
+    if IS_WINDOWS:
+        from multiprocessing.connection import Client
+        pipe_name, auth_name = endpoint["socket"].split("|", 1)
+        authkey = bytes.fromhex(Path(auth_name).read_text(encoding="ascii").strip())
+        with Client(pipe_name, family="AF_PIPE", authkey=authkey) as connection:
+            connection.send(request)
+            return connection.recv()
     with socket.socket(socket.AF_UNIX) as conn:
         conn.settimeout(45)
         conn.connect(endpoint["socket"])
@@ -818,19 +825,36 @@ def rpc(endpoint, request):
         return read_packet(conn, LIMIT * 8)
 
 
+class _NoNative:
+    socket_path = None
+    record = {}
+    owned_resources = []
+
+    def open(self):
+        return None
+
+    def close(self):
+        return None
+
+
 class Daemon:
     def __init__(self, store, who, cwd):
-        from .transports.claude import ClaudeEndpoint
         self.store, self.who, self.cwd = store, who, cwd
         self.stopping = threading.Event()
         self.confirm_due = {}
         self.incoming = queue.Queue(maxsize=256)
         key = hashlib.sha256(who.encode()).hexdigest()[:24]
-        self.control_path = store.root / (key + ".sock")
+        self.control_path = store.root / (key + (".pipe" if IS_WINDOWS else ".sock"))
         self.lock_path = store.root / (key + ".lock")
-        current = ns.current()
-        self.native = ClaudeEndpoint(current.endpoint_prefix + who.replace(":", "-")[:60], current.registry_prefix + key, self.receive,
-                                     socket_dir=ns.env_get("SOCKET_DIR"))
+        if IS_WINDOWS:
+            self.control_name = rf"\\.\pipe\chm-{key}"
+            self.native = _NoNative()
+        else:
+            from .transports.claude import ClaudeEndpoint
+            self.control_name = str(self.control_path)
+            current = ns.current()
+            self.native = ClaudeEndpoint(current.endpoint_prefix + who.replace(":", "-")[:60], current.registry_prefix + key, self.receive,
+                                         socket_dir=ns.env_get("SOCKET_DIR"))
 
     def receive(self, frame, sender):
         # Persist native input before returning to the listener. A crash after
@@ -878,8 +902,13 @@ class Daemon:
     def deliver(self, who, text, mid):
         if who.startswith("codex:"):
             from .transports.codex import enqueue
-            result = enqueue(who.split(":", 1)[1], text, mid)
-            return result
+            return enqueue(who.split(":", 1)[1], text, mid)
+        if who.startswith("omp:"):
+            from .transports.omp import deliver
+            return deliver(who.split(":", 1)[1], text, mid, self.store.root)
+        if IS_WINDOWS:
+            from ._platform import UnsupportedPlatform
+            raise UnsupportedPlatform()
         try:
             return self.native.send(self.target(who), text, msg_id=mid)
         except (ValueError, OSError) as exc:
@@ -1202,9 +1231,49 @@ class Daemon:
                 return
             return
 
+    def run_windows(self):
+        from multiprocessing.connection import Listener
+        self.store.root.mkdir(parents=True, exist_ok=True)
+        auth_path = self.store.root / (hashlib.sha256(self.who.encode()).hexdigest()[:24] + ".auth")
+        authkey = secrets.token_bytes(32)
+        auth_path.write_text(authkey.hex(), encoding="ascii")
+        listener = Listener(self.control_name, family="AF_PIPE", authkey=authkey)
+        started = start_identity(os.getpid())
+        if not started:
+            listener.close()
+            auth_path.unlink(missing_ok=True)
+            raise ValueError("cannot establish bridge process-start identity")
+        with self.store.db() as db:
+            db.execute("INSERT OR REPLACE INTO endpoint_protocol VALUES (?,?,?,?,?)",
+                       (self.who, os.getpid(), started, DAEMON_PROTOCOL, json.dumps(list(DAEMON_CAPABILITIES))))
+            db.execute("INSERT OR REPLACE INTO endpoints VALUES (?,?,?,?,?,?,?)",
+                       (self.who, os.getpid(), started, self.control_name + "|" + str(auth_path), None, None, self.cwd))
+        try:
+            while not self.stopping.is_set():
+                connection = listener.accept()
+                try:
+                    request = connection.recv()
+                    try:
+                        value = {"ok": True, "data": self.handle(request)}
+                    except Exception as exc:
+                        value = {"ok": False, "error": {"code": getattr(exc, "code", "bridge-error"), "message": str(exc)}}
+                    connection.send(value)
+                finally:
+                    connection.close()
+        finally:
+            listener.close()
+            auth_path.unlink(missing_ok=True)
+            with self.store.db() as db:
+                db.execute("DELETE FROM endpoints WHERE actor=? AND pid=?", (self.who, os.getpid()))
+                db.execute("DELETE FROM endpoint_protocol WHERE actor=? AND pid=?", (self.who, os.getpid()))
+
     def run(self):
-        require_posix()
-        os.umask(0o077)
+        if IS_WINDOWS:
+            return self.run_windows()
+        if not IS_WINDOWS:
+            from ._platform import require_posix
+            require_posix()
+            os.umask(0o077)
         # flock is held for the daemon lifetime. Never unlink it: another
         # contender may already have the same inode open.
         with self.lock_path.open("a+") as lock:
@@ -1340,7 +1409,9 @@ def check_daemon(row, action):
 
 
 def ensure_daemon(store, who):
-    require_posix()
+    if not IS_WINDOWS:
+        from ._platform import require_posix
+        require_posix()
     row = store.endpoint(who)
     if row:
         return row
@@ -1447,7 +1518,9 @@ def main(argv=None):
         if args.codex_bin:
             os.environ["CHM_CODEX_BIN"] = args.codex_bin
         configure_fallback(args.fallback)
-        require_posix()
+        if not IS_WINDOWS:
+            from ._platform import require_posix
+            require_posix()
         store = Store(args.root or ns.current().state_root())
         if args.command in ("mcp", "doctor"):
             parser.error(f"`{args.command}` is run through the `chm` command, not this module")
@@ -1455,6 +1528,8 @@ def main(argv=None):
             Daemon(store, args.actor, args.cwd).run()
             return 0
         if args.command == "list":
+            if IS_WINDOWS:
+                raise UnsupportedPlatform()
             from .transports.claude import discover_sessions
             result = {"endpoints": [{**e, "daemon_outdated": bool(daemon_missing(e, ALL_REQUIRED)), "steer_policy": store.policy(e["actor"])} for e in store.endpoints()], "steer_note": STEER_NOTE, "claude": [{**r, "actor": actor("claude", r["session_id"])} for r in discover_sessions() if not ns.is_registry_session(r["session_id"])]}
         else:

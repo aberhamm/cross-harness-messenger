@@ -22,13 +22,16 @@ def session_value(value: str) -> str:
 def environment_identity(env: dict[str, str]) -> dict | None:
     codex = env.get("CODEX_THREAD_ID") or env.get("CODEX_SESSION_ID")
     claude = env.get("CLAUDE_CODE_SESSION_ID")
+    omp = env.get("CHM_OMP_SESSION_ID")
     if env.get("CODEX_THREAD_ID") and env.get("CODEX_SESSION_ID") and env["CODEX_THREAD_ID"] != env["CODEX_SESSION_ID"]:
         raise ValueError("CODEX_THREAD_ID and CODEX_SESSION_ID disagree")
-    if codex and claude:
-        raise ValueError("both Claude and Codex session identities are present; remove stale inherited identity variables")
-    if codex or claude:
-        return {"provider": "codex" if codex else "claude", "session_id": session_value(codex or claude),
-                "basis": "environment-claimed"}
+    present = [("codex", codex), ("claude", claude), ("omp", omp)]
+    present = [(provider, value) for provider, value in present if value]
+    if len(present) > 1:
+        raise ValueError("multiple provider session identities are present; remove stale inherited identity variables")
+    if present:
+        provider, value = present[0]
+        return {"provider": provider, "session_id": session_value(value), "basis": "environment-claimed"}
     return None
 
 
