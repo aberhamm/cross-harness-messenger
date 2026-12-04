@@ -15,7 +15,6 @@ import secrets
 import socket
 import stat
 import struct
-import subprocess
 import sys
 import threading
 import time

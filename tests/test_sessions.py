@@ -103,7 +103,9 @@ class SessionsCase(unittest.TestCase):
         self.registry(53, "reused", "old")
         claude = self.executable("claude", {"agents --json --all": []})
         omp = self.executable("omp", {"collab list --json": {"hosts": []}})
-        lookup = lambda pid: self.info(pid, "new" if pid == 53 else "100") if pid != 52 else None
+        def lookup(pid):
+            return self.info(pid, "new" if pid == 53 else "100") if pid != 52 else None
+
         rows = {row["provider_task_id"]: row for row in self.collect(claude, omp, lookup)["sessions"]}
         self.assertEqual(("live", "idle", "registry"),
                          (rows["live"]["lifecycle_state"], rows["live"]["status"], rows["live"]["status_source"]))
@@ -177,10 +179,9 @@ class SessionsCase(unittest.TestCase):
             "session lease --json -- ended held": {"held": ["held"], "unknown": ["ended"]},
             "collab list --json": {"hosts": []},
         })
-        processes = lambda: [
-            ProcessInfo(80, 1, "omp.exe", "1"),
-            ProcessInfo(81, 80, "omp.exe", "2"),
-        ]
+        def processes():
+            return [ProcessInfo(80, 1, "omp.exe", "1"), ProcessInfo(81, 80, "omp.exe", "2")]
+
         report = sessions.collect(claude_root=self.claude, omp_root=self.omp, claude_bin=claude,
                                   omp_bin=omp, include_all=True, process_lister=processes,
                                   process_lookup=lambda pid: None, now=self.now)
