@@ -58,10 +58,17 @@ class SessionsCase(unittest.TestCase):
             "pid": pid, "sessionId": session_id, "procStart": start, **extra
         }), encoding="utf-8")
 
-    def transcript(self, session_id, **header):
+    def transcript(self, session_id, *, cwd=None, title=None, direct_session=False):
         path = self.omp / "agent" / "sessions" / "synthetic" / f"session_{session_id}.jsonl"
         path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(json.dumps({"sessionId": session_id, **header}) + "\n", encoding="utf-8")
+        session = {"type": "session", "version": 3, "id": session_id,
+                   "timestamp": "2026-01-02T01:04:00Z", "cwd": cwd}
+        records = [session] if direct_session else [
+            {"type": "title", "v": 1, "title": title or "Synthetic title", "source": "auto",
+             "updatedAt": "2026-01-02T02:04:00Z", "pad": "   "},
+            session,
+        ]
+        path.write_text("".join(json.dumps(record) + "\n" for record in records), encoding="utf-8")
         timestamp = self.now.timestamp()
         os.utime(path, (timestamp, timestamp))
         return path
@@ -77,20 +84,21 @@ class SessionsCase(unittest.TestCase):
 
     def test_agents_and_registry_merge_without_socket_path(self):
         self.registry(41, "alpha", "100", cwd="C:/registry", status="waiting",
-                      messagingSocketPath="synthetic-secret-pipe")
+                      startedAt=1767315840000, messagingSocketPath="synthetic-secret-pipe")
         claude = self.executable("claude", {"agents --json --all": [{
             "sessionId": "alpha", "pid": 41, "cwd": "C:/work", "name": "builder",
-            "status": "busy", "waitingFor": "input", "startedAt": "2026-01-02T02:04:00Z"
+            "status": "busy", "waitingFor": "input", "startedAt": 1767319440000
         }]})
         omp = self.executable("omp", {"collab list --json": {"version": 1, "hosts": []}})
         report = self.collect(claude, omp, lambda pid: self.info(pid))
         row = report["sessions"][0]
         self.assertEqual(("agents-json", "busy", "C:/work"),
                          (row["status_source"], row["status"], row["cwd"]))
+        self.assertEqual("2026-01-02T02:04:00+00:00", row["started_at"])
         self.assertNotIn("messagingSocketPath", json.dumps(report))
 
     def test_registry_only_live_stale_and_pid_reuse(self):
-        self.registry(51, "live", "100", status="idle")
+        self.registry(51, "live", "100", status="idle", startedAt="2026-01-02T01:04:00Z")
         self.registry(52, "gone", "200")
         self.registry(53, "reused", "old")
         claude = self.executable("claude", {"agents --json --all": []})
@@ -99,6 +107,7 @@ class SessionsCase(unittest.TestCase):
         rows = {row["provider_task_id"]: row for row in self.collect(claude, omp, lookup)["sessions"]}
         self.assertEqual(("live", "idle", "registry"),
                          (rows["live"]["lifecycle_state"], rows["live"]["status"], rows["live"]["status_source"]))
+        self.assertEqual("2026-01-02T01:04:00+00:00", rows["live"]["started_at"])
         for key in ("gone", "reused"):
             self.assertEqual(("dead", "stale-registry"),
                              (rows[key]["lifecycle_state"], rows[key]["status"]))
@@ -129,6 +138,21 @@ class SessionsCase(unittest.TestCase):
         row = report["sessions"][0]
         self.assertEqual(("held-one", "idle", "collab", 71, "C:/header"),
                          (row["provider_task_id"], row["status"], row["status_source"], row["pid"], row["cwd"]))
+        self.assertEqual(("Header title", "2026-01-02T01:04:00+00:00", "2026-01-02T03:04:00+00:00"),
+                         (row["title"], row["started_at"], row["last_activity_at"]))
+        self.assertNotIn("modified_at", row)
+        self.assertEqual("2h", sessions._age(row, self.now))
+
+    def test_older_transcript_starts_with_session_header(self):
+        self.transcript("older", cwd="C:/older", direct_session=True)
+        claude = self.executable("claude", {"agents --json --all": []})
+        omp = self.executable("omp", {
+            "session lease --json -- older": {"held": ["older"], "unknown": []},
+            "collab list --json": {"hosts": []},
+        })
+        row = self.collect(claude, omp)["sessions"][0]
+        self.assertEqual(("older", "C:/older", None),
+                         (row["provider_task_id"], row["cwd"], row["title"]))
 
     def test_all_includes_ended_and_worker_child_is_excluded_from_count(self):
         self.transcript("held")
@@ -160,6 +184,18 @@ class SessionsCase(unittest.TestCase):
         self.assertEqual({"tmux_attach", "app_open", "handoff", "cctrl_restore"}, set(row["action_capabilities"]))
         for capability in row["action_capabilities"].values():
             self.assertEqual({"available": False, "reason": "discovery-only"}, capability)
+
+    def test_table_truncates_and_pads_wide_title(self):
+        document = {
+            "generated_at": self.now.isoformat(), "warnings": [],
+            "sessions": [{"provider": "omp", "status": "live", "title": "🚀" * 20,
+                          "cwd": "C:/work", "pid": None, "started_at": "2026-01-02T01:04:00Z",
+                          "last_activity_at": "2026-01-02T02:04:00Z"}],
+        }
+        table = sessions._table(document)
+        self.assertIn("AGE  LAST", table.splitlines()[0])
+        self.assertIn("2h   1h", table)
+        self.assertEqual(12, table.splitlines()[1].count("🚀"))
 
 
 class SessionsCliTests(unittest.TestCase):

@@ -5,6 +5,7 @@ import argparse
 import datetime as dt
 import json
 import os
+import unicodedata
 from pathlib import Path
 import socket
 import subprocess
@@ -44,6 +45,19 @@ def _integer(value: Any) -> Optional[int]:
         return int(value)
     return None
 
+def _timestamp(value: Any) -> Optional[str]:
+    if isinstance(value, int) and not isinstance(value, bool):
+        try:
+            return dt.datetime.fromtimestamp(value / 1000, dt.timezone.utc).isoformat()
+        except (OverflowError, OSError, ValueError):
+            return None
+    if isinstance(value, str) and value:
+        try:
+            return dt.datetime.fromisoformat(value.replace("Z", "+00:00")).astimezone(dt.timezone.utc).isoformat()
+        except ValueError:
+            return None
+    return None
+
 
 def _runtime() -> str:
     return "windows-native" if sys.platform == "win32" else "posix"
@@ -55,7 +69,7 @@ def _row(provider: str, session_id: str, *, cwd: Optional[str] = None,
          status_source: str = "unknown", waiting_for: Optional[str] = None,
          lifecycle_state: str = "live", confidence: str = "medium",
          transcript: Optional[str] = None, started_at: Optional[str] = None,
-         modified_at: Optional[float] = None) -> Dict[str, Any]:
+         last_activity_at: Optional[float] = None) -> Dict[str, Any]:
     row: Dict[str, Any] = {
         "task_key": f"{provider}:{session_id}",
         "provider": provider,
@@ -78,8 +92,8 @@ def _row(provider: str, session_id: str, *, cwd: Optional[str] = None,
     }
     if started_at:
         row["started_at"] = started_at
-    if modified_at is not None:
-        row["modified_at"] = dt.datetime.fromtimestamp(modified_at, dt.timezone.utc).isoformat()
+    if last_activity_at is not None:
+        row["last_activity_at"] = dt.datetime.fromtimestamp(last_activity_at, dt.timezone.utc).isoformat()
     return row
 
 
@@ -127,7 +141,7 @@ def collect_claude(root: Path, binary: str,
                 name=_text(item.get("name")), title=_text(item.get("title")),
                 pid=_integer(item.get("pid")), status=status,
                 status_source="agents-json", waiting_for=_text(item.get("waitingFor")),
-                confidence="high", started_at=_text(item.get("startedAt")))
+                confidence="high", started_at=_timestamp(item.get("startedAt")))
 
     registry = root / "sessions"
     try:
@@ -159,18 +173,23 @@ def collect_claude(root: Path, binary: str,
                     existing["cwd"] = _text(record.get("cwd"))
                 if existing.get("pid") is None:
                     existing["pid"] = pid
+                if existing.get("started_at") is None:
+                    started_at = _timestamp(record.get("startedAt"))
+                    if started_at:
+                        existing["started_at"] = started_at
             continue
         if valid:
             status = _text(record.get("status")) or "unknown"
             rows[session_id] = _row(
                 "claude", session_id, cwd=_text(record.get("cwd")),
                 name=_text(record.get("name")), title=_text(record.get("title")), pid=pid,
-                status=status, status_source="registry", confidence="medium")
+                status=status, status_source="registry", confidence="medium",
+                started_at=_timestamp(record.get("startedAt")))
         else:
             rows[session_id] = _row(
                 "claude", session_id, cwd=_text(record.get("cwd")), pid=pid,
                 status="stale-registry", status_source="registry", lifecycle_state="dead",
-                confidence="high")
+                confidence="high", started_at=_timestamp(record.get("startedAt")))
     return list(rows.values()), warnings
 
 
@@ -180,24 +199,23 @@ def _session_id_from_path(path: Path) -> Optional[str]:
     return candidate if candidate else None
 
 
-def _header(path: Path) -> Dict[str, Any]:
+def _headers(path: Path) -> Tuple[Optional[Dict[str, Any]], Optional[Dict[str, Any]]]:
     if path.is_symlink():
         raise ValueError("refusing symlink")
+    records: List[Dict[str, Any]] = []
     with path.open(encoding="utf-8") as handle:
-        line = handle.readline(_MAX_FILE + 1)
-    if len(line) > _MAX_FILE:
-        raise ValueError("first line is too large")
-    value = json.loads(line)
-    return value if isinstance(value, dict) else {}
-
-
-def _nested(record: Dict[str, Any], *names: str) -> Any:
-    for source in (record, record.get("session"), record.get("data"), record.get("header")):
-        if isinstance(source, dict):
-            for name in names:
-                if source.get(name) is not None:
-                    return source[name]
-    return None
+        for _ in range(2):
+            line = handle.readline(_MAX_FILE + 1)
+            if not line:
+                break
+            if len(line) > _MAX_FILE:
+                raise ValueError("header line is too large")
+            value = json.loads(line)
+            if isinstance(value, dict):
+                records.append(value)
+    title = next((record for record in records if record.get("type") == "title"), None)
+    session = next((record for record in records if record.get("type") == "session"), None)
+    return title, session
 
 
 def _omp_candidates(root: Path, days: int, now: dt.datetime,
@@ -227,15 +245,18 @@ def _omp_candidates(root: Path, days: int, now: dt.datetime,
                 stat = path.stat()
                 if stat.st_mtime < cutoff:
                     continue
-                header = _header(path)
-                session_id = _text(_nested(header, "sessionId", "session_id", "id")) or _session_id_from_path(path)
+                title_record, session_record = _headers(path)
+                session_id = (_text(session_record.get("id")) if session_record else None) or _session_id_from_path(path)
                 if not session_id:
                     continue
                 current = candidates.setdefault(session_id, {})
                 current["transcript"] = str(path)
-                current["modified_at"] = stat.st_mtime
-                current["cwd"] = _text(_nested(header, "cwd", "workingDirectory")) or current.get("cwd")
-                current["title"] = _text(_nested(header, "title", "name"))
+                current["last_activity_at"] = stat.st_mtime
+                if session_record:
+                    current["cwd"] = _text(session_record.get("cwd")) or current.get("cwd")
+                    current["started_at"] = _timestamp(session_record.get("timestamp"))
+                if title_record:
+                    current["title"] = _text(title_record.get("title"))
             except (OSError, ValueError, json.JSONDecodeError, UnicodeError) as exc:
                 warnings.append(_warning("omp", f"ignored transcript {path.name}: {exc}"))
     return candidates
@@ -293,7 +314,8 @@ def collect_omp(root: Path, binary: str, days: int, include_all: bool,
             name=_text(host.get("name") or host.get("model")), title=candidate.get("title"),
             pid=_integer(host.get("pid")), status=status, status_source=source,
             lifecycle_state="live" if live else "ended", confidence="high" if live else "medium",
-            transcript=candidate.get("transcript"), modified_at=candidate.get("modified_at")))
+            transcript=candidate.get("transcript"), started_at=candidate.get("started_at"),
+            last_activity_at=candidate.get("last_activity_at")))
     try:
         process_count = _top_level_omp(processes())
         if len(held) != process_count:
@@ -326,7 +348,7 @@ def collect(*, claude_root: Optional[Path] = None, omp_root: Optional[Path] = No
 
 
 def _age(row: Dict[str, Any], now: dt.datetime) -> str:
-    value = row.get("started_at") or row.get("modified_at")
+    value = row.get("started_at")
     if not isinstance(value, str):
         return "-"
     try:
@@ -340,17 +362,34 @@ def _age(row: Dict[str, Any], now: dt.datetime) -> str:
         return f"{seconds // 3600}h"
     return f"{seconds // 86400}d"
 
+def _fit(value: str, width: int) -> str:
+    result = ""
+    used = 0
+    for character in value:
+        size = 2 if unicodedata.east_asian_width(character) in {"W", "F"} else 1
+        if used + size > width:
+            break
+        result += character
+        used += size
+    return result + " " * (width - used)
+
+
+def _elapsed(value: Any, now: dt.datetime) -> str:
+    return _age({"started_at": value}, now)
+
 
 def _table(document: Dict[str, Any]) -> str:
     now = dt.datetime.fromisoformat(document["generated_at"])
-    headings = ("PROVIDER", "STATUS", "NAME/TITLE", "CWD", "PID", "AGE")
+    headings = ("PROVIDER", "STATUS", "NAME/TITLE", "CWD", "PID", "AGE", "LAST")
     body = []
     for row in document["sessions"]:
         body.append((row["provider"], row["status"], row.get("name") or row.get("title") or "-",
-                     row.get("cwd") or "-", str(row.get("pid") or "-"), _age(row, now)))
-    widths = [max(len(headings[i]), *(len(item[i]) for item in body)) if body else len(headings[i]) for i in range(6)]
-    lines = ["  ".join(headings[i].ljust(widths[i]) for i in range(6))]
-    lines.extend("  ".join(item[i].ljust(widths[i]) for i in range(6)) for item in body)
+                     row.get("cwd") or "-", str(row.get("pid") or "-"), _age(row, now),
+                     _elapsed(row.get("last_activity_at"), now)))
+    widths = [max(len(headings[i]), *(len(item[i]) for item in body)) if body else len(headings[i]) for i in range(7)]
+    widths[2] = 24
+    lines = ["  ".join(_fit(headings[i], widths[i]) for i in range(7))]
+    lines.extend("  ".join(_fit(item[i], widths[i]) for i in range(7)) for item in body)
     for warning in document["warnings"]:
         lines.append(f"warning [{warning['provider']}]: {warning['message']}")
     return "\n".join(lines)
