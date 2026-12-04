@@ -1,10 +1,9 @@
 """The few places chm differs between POSIX and Windows, in one module.
 
-The bridge daemon, the Claude transport (a private Unix socket with peer
-credential checks) and the Codex App Server proxy (select() on pipes, process
-groups) are POSIX-only. On Windows they fail with UNSUPPORTED_MESSAGE instead of
-a traceback. Everything else (imports, `chm --help`, `chm doctor`, the wire
-format, the WebSocket framing) is portable.
+The bridge daemon and the Claude transport run on both: Unix sockets with peer
+credentials on POSIX, authenticated named pipes on Windows. The Codex App Server
+proxy (select() on pipes, process groups) is POSIX-only and fails on Windows with
+UNSUPPORTED_MESSAGE instead of a traceback.
 """
 from __future__ import annotations
 
@@ -20,9 +19,9 @@ from typing import List, Optional
 IS_WINDOWS = sys.platform == "win32"
 
 UNSUPPORTED_MESSAGE = (
-    "chm's messaging bridge needs POSIX features (Unix sockets, file locks, process groups) "
-    "that Windows does not provide, so this command is not supported on Windows. "
-    "`chm --help` and `chm doctor` work; run the bridge on macOS or Linux (or WSL)."
+    "The Codex App Server connection needs POSIX features (Unix sockets, select() on pipes, process groups) "
+    "that Windows does not provide, so it is not supported on Windows. "
+    "Run the Codex side of the bridge on macOS or Linux (or WSL)."
 )
 
 @dataclass(frozen=True)
@@ -79,17 +78,6 @@ if IS_WINDOWS:
     _kernel32.Process32FirstW.restype = wintypes.BOOL
     _kernel32.Process32NextW.argtypes = (wintypes.HANDLE, ctypes.POINTER(PROCESSENTRY32W))
     _kernel32.Process32NextW.restype = wintypes.BOOL
-
-
-class UnsupportedPlatform(ValueError):
-    """A feature that cannot work on this platform. `code` is the machine-readable error code."""
-
-    code = "unsupported-platform"
-
-
-def require_posix() -> None:
-    if IS_WINDOWS:
-        raise UnsupportedPlatform(UNSUPPORTED_MESSAGE)
 
 
 def try_lock(handle) -> bool:

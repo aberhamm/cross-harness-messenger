@@ -115,6 +115,14 @@ class OmpLedgerTests(OmpTransportTests):
         self.assertEqual("ambiguous", self.send(mid, lambda *_: self.fail("ambiguous OMP send replayed"))["status"])
         self.assertEqual([mid], calls)
 
+    def test_omp_unavailable_endpoint_fails_definitively_not_stuck_submitting(self):
+        stale = ProcessInfo(7, 1, "omp.exe", "reused")
+        with mock.patch.object(omp, "process_info", return_value=stale), \
+                mock.patch.object(omp, "_exchange", side_effect=AssertionError("exchanged with a stale endpoint")):
+            result = self.sender.send("omp:session-7", "synthetic work", mid=str(uuid.uuid4()))
+        self.assertEqual("failed", result["status"])
+        self.assertIn("nothing submitted", json.loads(result["detail"])["reason"])
+
     def test_omp_recipient_ack_is_idempotent(self):
         mid = str(uuid.uuid4())
         original = self.send(mid)

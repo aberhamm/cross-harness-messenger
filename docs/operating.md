@@ -10,7 +10,7 @@ For the guarantees and the retry rules, read [PROTOCOL.md](PROTOCOL.md). This pa
 | Ledger | `<root>/ledger.sqlite3` | mode 0600 on POSIX. The source of truth for messages and events |
 | Per-actor daemon files | `<root>/<key>.sock`/Windows named pipe, `<key>.lock`, `<key>.log` | `key` is the first 24 hex characters of SHA-256(actor) |
 | OMP registry | `<root>/omp/sessions/` | Public session metadata and separate private endpoint secrets |
-| Claude callback sockets | `$CHM_SOCKET_DIR`, else `/tmp/cc-socks-<uid>` | POSIX only; Windows Claude transport remains unsupported |
+| Claude callback sockets | `$CHM_SOCKET_DIR`, else `/tmp/cc-socks-<uid>`; on Windows a `\\.\pipe\LOCAL\cc-msg-<32 hex>` pipe plus a private `~/.claude/sessions/<pid>.<sha256>.key` file | The Windows pipe name and key file follow Claude Code's own layout (verified against 2.1.336) |
 
 The CLI sets umask 077 on entry. There is no config file.
 
@@ -90,7 +90,7 @@ chm enable --accept-steer                   # same as policy --steer allow, at e
 - `chm stop` asks the daemon to remove its own sockets and ownership record. Use it instead of `kill`. If cleanup stays pending, inspect the ledger's `ownership` table; do not kill an unverified pid.
 - Before stopping a daemon that has `held`, `submitting` or `ambiguous` rows, read [bridge-daemon-migration.md](bridge-daemon-migration.md): callbacks for those rows are bound to the old daemon's pid and socket.
 
-On Windows the per-session daemon uses a current-user authenticated named pipe for CLI control. OMP delivery is available; a `claude:` recipient still fails with `unsupported-platform`. The OMP endpoint has its own random secret in a separate private file and accepts a transfer as `submitted`; that is not proof the recipient handled it.
+On Windows the per-session daemon uses a current-user authenticated named pipe for CLI control and runs detached from the caller's console. OMP and `claude:` delivery are both available. A `claude:` send writes to the recipient's `cc-msg` pipe after checking the pipe server's PID and start time against its registry record and the key file's owner and ACL; the result is `submitted`, because Claude sends no positive receipt. Replies and `held` statuses arrive on the daemon's own `cc-msg` pipe. The OMP endpoint has its own random secret in a separate private file and accepts a transfer as `submitted`; that is not proof the recipient handled it.
 
 ## chm mcp
 

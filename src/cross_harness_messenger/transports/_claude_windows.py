@@ -26,8 +26,12 @@ PIPE_REJECT_REMOTE_CLIENTS = 0x8
 SDDL_REVISION_1 = 1
 SE_FILE_OBJECT = 1
 DACL_SECURITY_INFORMATION = 0x4
+OWNER_SECURITY_INFORMATION = 0x1
 AclSizeInformation = 2
 ACCESS_ALLOWED_ACE_TYPE = 0
+ACCESS_DENIED_ACE_TYPE = 1
+TOKEN_QUERY = 0x0008
+TokenUser = 1
 
 kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
 advapi32 = ctypes.WinDLL("advapi32", use_last_error=True)
@@ -52,6 +56,11 @@ advapi32.ConvertStringSecurityDescriptorToSecurityDescriptorW.restype = wintypes
 advapi32.GetNamedSecurityInfoW.restype = wintypes.DWORD
 advapi32.GetAce.restype = wintypes.BOOL
 advapi32.EqualSid.restype = wintypes.BOOL
+kernel32.GetCurrentProcess.restype = wintypes.HANDLE
+advapi32.OpenProcessToken.argtypes = [wintypes.HANDLE, wintypes.DWORD, ctypes.POINTER(wintypes.HANDLE)]
+advapi32.GetTokenInformation.argtypes = [wintypes.HANDLE, ctypes.c_int, ctypes.c_void_p, wintypes.DWORD,
+                                         ctypes.POINTER(wintypes.DWORD)]
+kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
 
 
 def pipe_path(value):
@@ -201,31 +210,53 @@ def _well_known_sid(sddl):
     return descriptor, sid
 
 
+def _token_user():
+    """Return (buffer, sid) for this process's user; the SID lives inside the buffer."""
+    token = wintypes.HANDLE()
+    if not advapi32.OpenProcessToken(kernel32.GetCurrentProcess(), TOKEN_QUERY, ctypes.byref(token)):
+        _error("OpenProcessToken")
+    try:
+        size = wintypes.DWORD()
+        advapi32.GetTokenInformation(token, TokenUser, None, 0, ctypes.byref(size))
+        buffer = ctypes.create_string_buffer(size.value)
+        if not advapi32.GetTokenInformation(token, TokenUser, buffer, size, ctypes.byref(size)):
+            _error("GetTokenInformation")
+        return buffer, ctypes.c_void_p.from_buffer(buffer)
+    finally:
+        kernel32.CloseHandle(token)
+
+
 def private_acl(path):
+    """True when the file is owned by this user (or SYSTEM/Administrators) and no one else is allowed in."""
     owner = wintypes.LPVOID()
     dacl = wintypes.LPVOID()
     descriptor = wintypes.LPVOID()
-    result = advapi32.GetNamedSecurityInfoW(str(path), SE_FILE_OBJECT, DACL_SECURITY_INFORMATION | 0x1,
+    result = advapi32.GetNamedSecurityInfoW(str(path), SE_FILE_OBJECT, DACL_SECURITY_INFORMATION | OWNER_SECURITY_INFORMATION,
                                             ctypes.byref(owner), None, ctypes.byref(dacl), None,
                                             ctypes.byref(descriptor))
     if result:
         raise OSError(result, "GetNamedSecurityInfoW")
     system_desc = admin_desc = owner_rights_desc = None
     try:
+        _user_buffer, user = _token_user()
         owner_rights_desc, owner_rights = _well_known_sid("OW")
         system_desc, system = _well_known_sid("SY")
         admin_desc, admin = _well_known_sid("BA")
+        if not owner or not any(advapi32.EqualSid(owner, expected) for expected in (user, system, admin)):
+            return False
         info = ACL_SIZE_INFORMATION()
         if not dacl or not advapi32.GetAclInformation(dacl, ctypes.byref(info), ctypes.sizeof(info), AclSizeInformation):
             return False
-        allowed = (owner, owner_rights, system, admin)
+        allowed = (user, owner_rights, system, admin)
         for index in range(info.AceCount):
             ace = wintypes.LPVOID()
             if not advapi32.GetAce(dacl, index, ctypes.byref(ace)):
                 _error("GetAce")
             header = ctypes.cast(ace, ctypes.POINTER(ACE_HEADER)).contents
-            if header.AceType != ACCESS_ALLOWED_ACE_TYPE:
+            if header.AceType == ACCESS_DENIED_ACE_TYPE:
                 continue
+            if header.AceType != ACCESS_ALLOWED_ACE_TYPE:
+                return False  # callback/object ACEs could grant access we cannot evaluate here
             sid = ctypes.c_void_p(ace.value + ACCESS_ALLOWED_ACE.SidStart.offset)
             if not any(advapi32.EqualSid(sid, expected) for expected in allowed):
                 return False

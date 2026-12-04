@@ -25,7 +25,7 @@ import time
 import uuid
 
 from . import namespace as ns
-from ._platform import IS_WINDOWS, UnsupportedPlatform, pid_alive, process_info, try_lock
+from ._platform import IS_WINDOWS, pid_alive, process_info, try_lock
 from .adapters import RouteRefused, UnknownOutcome, configure_fallback, get_fallback
 from .identity import environment_identity, claude_ancestor_identity, session_value
 
@@ -905,10 +905,12 @@ class Daemon:
             return enqueue(who.split(":", 1)[1], text, mid)
         if who.startswith("omp:"):
             from .transports.omp import deliver
-            return deliver(who.split(":", 1)[1], text, mid, self.store.root)
-        if IS_WINDOWS:
-            from ._platform import UnsupportedPlatform
-            raise UnsupportedPlatform()
+            # deliver() raises only before it writes (discovery, secret); the
+            # exchange itself reports ambiguity, so a raise is a definitive failure.
+            try:
+                return deliver(who.split(":", 1)[1], text, mid, self.store.root)
+            except (ValueError, OSError) as exc:
+                return {"status": "failed", "reason": str(exc), "method": "omp-extension"}
         try:
             return self.native.send(self.target(who), text, msg_id=mid)
         except (ValueError, OSError) as exc:
@@ -1231,6 +1233,45 @@ class Daemon:
                 return
             return
 
+    def service_once(self, last_confirm):
+        """One pass of background work: steer confirmation, persisted dispatch, native ingress."""
+        if time.time() - last_confirm >= 5:
+            last_confirm = time.time()
+            try:
+                self.confirm_pending()
+            except Exception as exc:
+                print(f"steer confirmation failed: {exc}", file=sys.stderr, flush=True)
+        # Only persisted means no submission began. Atomic claim
+        # recovers ingress interrupted before scheduling. Never
+        # replay submitting or ambiguous attempts after restart.
+        with self.store.db() as db:
+            pending = [r[0] for r in db.execute("SELECT id FROM messages WHERE dispatcher=? AND status='persisted' ORDER BY created LIMIT 16", (self.who,))]
+        for mid in pending:
+            try:
+                self.dispatch(mid)
+            except Exception as exc:
+                print(f"native dispatch failed: {exc}", file=sys.stderr, flush=True)
+        # Drain bounded native ingress between IPC requests. A
+        # provider outage cannot terminate the callback service.
+        for _ in range(16):
+            try:
+                frame, sender = self.incoming.get_nowait()
+            except queue.Empty:
+                break
+            try:
+                self.incoming_message(frame, sender)
+            except Exception as exc:
+                print(f"native ingress failed: {exc}", file=sys.stderr, flush=True)
+        return last_confirm
+
+    def _service_windows(self):
+        # The AF_PIPE listener has no accept timeout, so background work runs on
+        # its own thread. Store.claim keeps dispatch single-shot across threads.
+        last_confirm = 0.0
+        while not self.stopping.is_set():
+            last_confirm = self.service_once(last_confirm)
+            self.stopping.wait(.2)
+
     def run_windows(self):
         from multiprocessing import AuthenticationError
         from multiprocessing.connection import Listener
@@ -1255,12 +1296,17 @@ class Daemon:
                 listener.close()
                 auth_path.unlink(missing_ok=True)
                 raise ValueError("cannot establish bridge process-start identity")
-            with self.store.db() as db:
-                db.execute("INSERT OR REPLACE INTO endpoint_protocol VALUES (?,?,?,?,?)",
-                           (self.who, os.getpid(), started, DAEMON_PROTOCOL, json.dumps(list(DAEMON_CAPABILITIES))))
-                db.execute("INSERT OR REPLACE INTO endpoints VALUES (?,?,?,?,?,?,?)",
-                           (self.who, os.getpid(), started, self.control_name + "|" + str(auth_path), None, None, self.cwd))
+            worker = None
             try:
+                self.native.open()
+                with self.store.db() as db:
+                    db.execute("INSERT OR REPLACE INTO endpoint_protocol VALUES (?,?,?,?,?)",
+                               (self.who, os.getpid(), started, DAEMON_PROTOCOL, json.dumps(list(DAEMON_CAPABILITIES))))
+                    db.execute("INSERT OR REPLACE INTO endpoints VALUES (?,?,?,?,?,?,?)",
+                               (self.who, os.getpid(), started, self.control_name + "|" + str(auth_path),
+                                str(self.native.socket_path), self.native.record.get("name"), self.cwd))
+                worker = threading.Thread(target=self._service_windows, name="chm-daemon-service", daemon=True)
+                worker.start()
                 while not self.stopping.is_set():
                     try:
                         connection = listener.accept()
@@ -1276,16 +1322,19 @@ class Daemon:
                     finally:
                         connection.close()
             finally:
+                self.stopping.set()
+                if worker is not None:
+                    worker.join(timeout=5)
                 listener.close()
+                self.native.close()
                 auth_path.unlink(missing_ok=True)
                 with self.store.db() as db:
                     db.execute("DELETE FROM endpoints WHERE actor=? AND pid=?", (self.who, os.getpid()))
                     db.execute("DELETE FROM endpoint_protocol WHERE actor=? AND pid=?", (self.who, os.getpid()))
+
     def run(self):
         if IS_WINDOWS:
             return self.run_windows()
-        from ._platform import require_posix
-        require_posix()
         os.umask(0o077)
         # flock is held for the daemon lifetime. Never unlink it: another
         # contender may already have the same inode open.
@@ -1328,33 +1377,7 @@ class Daemon:
                 signal.signal(signal.SIGINT, lambda *_: self.stopping.set())
                 last_confirm = 0.0
                 while not self.stopping.is_set():
-                    if time.time() - last_confirm >= 5:
-                        last_confirm = time.time()
-                        try:
-                            self.confirm_pending()
-                        except Exception as exc:
-                            print(f"steer confirmation failed: {exc}", file=sys.stderr, flush=True)
-                    # Only persisted means no submission began. Atomic claim
-                    # recovers ingress interrupted before scheduling. Never
-                    # replay submitting or ambiguous attempts after restart.
-                    with self.store.db() as db:
-                        pending = [r[0] for r in db.execute("SELECT id FROM messages WHERE dispatcher=? AND status='persisted' ORDER BY created LIMIT 16", (self.who,))]
-                    for mid in pending:
-                        try:
-                            self.dispatch(mid)
-                        except Exception as exc:
-                            print(f"native dispatch failed: {exc}", file=sys.stderr, flush=True)
-                    # Drain bounded native ingress between IPC requests. A
-                    # provider outage cannot terminate the callback service.
-                    for _ in range(16):
-                        try:
-                            frame, sender = self.incoming.get_nowait()
-                        except queue.Empty:
-                            break
-                        try:
-                            self.incoming_message(frame, sender)
-                        except Exception as exc:
-                            print(f"native ingress failed: {exc}", file=sys.stderr, flush=True)
+                    last_confirm = self.service_once(last_confirm)
                     try:
                         conn, _ = listener.accept()
                     except socket.timeout:
@@ -1422,16 +1445,17 @@ def check_daemon(row, action):
 
 
 def ensure_daemon(store, who):
-    if not IS_WINDOWS:
-        from ._platform import require_posix
-        require_posix()
     row = store.endpoint(who)
     if row:
         return row
     log = store.root / (hashlib.sha256(who.encode()).hexdigest()[:24] + ".log")
+    # Windows ignores start_new_session; without its own console the daemon
+    # would die with the caller's console (an agent's shell tool, for one).
+    detach = ({"creationflags": subprocess.DETACHED_PROCESS | subprocess.CREATE_NEW_PROCESS_GROUP} if IS_WINDOWS
+              else {"start_new_session": True})
     with log.open("ab") as output:
         process = subprocess.Popen([sys.executable, "-m", "cross_harness_messenger.native_bridge", "--root", str(store.root), "--namespace", ns.current().name, "--cli", ns.current().cli, "_serve", who, "--cwd", os.getcwd()],
-                                   stdin=subprocess.DEVNULL, stdout=output, stderr=output, start_new_session=True)
+                                   stdin=subprocess.DEVNULL, stdout=output, stderr=output, **detach)
     for _ in range(100):
         row = store.endpoint(who)
         if row:
@@ -1531,9 +1555,6 @@ def main(argv=None):
         if args.codex_bin:
             os.environ["CHM_CODEX_BIN"] = args.codex_bin
         configure_fallback(args.fallback)
-        if not IS_WINDOWS:
-            from ._platform import require_posix
-            require_posix()
         store = Store(args.root or ns.current().state_root())
         if args.command in ("mcp", "doctor"):
             parser.error(f"`{args.command}` is run through the `chm` command, not this module")
@@ -1541,8 +1562,6 @@ def main(argv=None):
             Daemon(store, args.actor, args.cwd).run()
             return 0
         if args.command == "list":
-            if IS_WINDOWS:
-                raise UnsupportedPlatform()
             from .transports.claude import discover_sessions
             result = {"endpoints": [{**e, "daemon_outdated": bool(daemon_missing(e, ALL_REQUIRED)), "steer_policy": store.policy(e["actor"])} for e in store.endpoints()], "steer_note": STEER_NOTE, "claude": [{**r, "actor": actor("claude", r["session_id"])} for r in discover_sessions() if not ns.is_registry_session(r["session_id"])]}
         else:
