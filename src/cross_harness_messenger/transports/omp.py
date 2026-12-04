@@ -136,7 +136,7 @@ def deliver(session_id: str, text: str, client_id: str, root: Optional[Path] = N
         return {"status": "ambiguous", "reason": str(exc), "method": "omp-extension"}
     if not isinstance(response, dict):
         return {"status": "ambiguous", "reason": "invalid OMP endpoint reply", "method": "omp-extension"}
-    if response.get("ok") is True and response.get("status") in {"submitted", "accepted"}:
-        return {"status": "submitted", "method": "omp-extension", "duplicate": bool(response.get("duplicate"))}
+    if response.get("ok") is True and response.get("status") in {"submitted", "queued"}:
+        return {"status": response["status"], "method": "omp-extension", "duplicate": bool(response.get("duplicate"))}
     return {"status": "failed", "reason": str(response.get("error") or "OMP endpoint refused delivery"),
             "method": "omp-extension"}

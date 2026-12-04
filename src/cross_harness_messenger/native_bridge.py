@@ -1233,20 +1233,23 @@ class Daemon:
             return
 
     def run_windows(self):
+        from multiprocessing import AuthenticationError
         from multiprocessing.connection import Listener
         self.store.root.mkdir(parents=True, exist_ok=True)
         auth_path = self.store.root / (hashlib.sha256(self.who.encode()).hexdigest()[:24] + ".auth")
-        authkey = secrets.token_bytes(32)
-        temporary = auth_path.with_name(auth_path.name + f".{os.getpid()}.tmp")
-        try:
-            temporary.write_text(authkey.hex(), encoding="ascii")
-            os.chmod(temporary, 0o600)
-            os.replace(temporary, auth_path)
-        finally:
-            temporary.unlink(missing_ok=True)
+        # Lock before touching the auth file: a losing contender must not
+        # replace the running daemon's key.
         with self.lock_path.open("a+") as lock:
             if not try_lock(lock):
                 return
+            authkey = secrets.token_bytes(32)
+            temporary = auth_path.with_name(auth_path.name + f".{os.getpid()}.tmp")
+            try:
+                temporary.write_text(authkey.hex(), encoding="ascii")
+                os.chmod(temporary, 0o600)
+                os.replace(temporary, auth_path)
+            finally:
+                temporary.unlink(missing_ok=True)
             listener = Listener(self.control_name, family="AF_PIPE", authkey=authkey)
             started = start_identity(os.getpid())
             if not started:
@@ -1260,7 +1263,10 @@ class Daemon:
                            (self.who, os.getpid(), started, self.control_name + "|" + str(auth_path), None, None, self.cwd))
             try:
                 while not self.stopping.is_set():
-                    connection = listener.accept()
+                    try:
+                        connection = listener.accept()
+                    except (AuthenticationError, ConnectionError, EOFError):
+                        continue  # a client with the wrong key, or one that hung up mid-handshake
                     try:
                         request = connection.recv()
                         try:

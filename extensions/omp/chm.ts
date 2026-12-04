@@ -15,6 +15,7 @@ let endpointName: string | undefined;
 let recordPath: string | undefined;
 let secretPath: string | undefined;
 let busy = false;
+let current: ExtensionContext | undefined;
 let recordWrite = Promise.resolve();
 const delivered = new Set<string>();
 const pending = new WeakMap<object, Buffer>();
@@ -30,9 +31,24 @@ function stateRoot(): string {
 async function privateWrite(path: string, value: unknown): Promise<void> {
 	await mkdir(join(path, ".."), { recursive: true, mode: 0o700 });
 	const temporary = `${path}.${process.pid}.${randomBytes(6).toString("hex")}.tmp`;
-	await Bun.write(temporary, JSON.stringify(value));
-	if (process.platform !== "win32") await chmod(temporary, 0o600);
-	await rename(temporary, path);
+	try {
+		await Bun.write(temporary, JSON.stringify(value));
+		if (process.platform !== "win32") await chmod(temporary, 0o600);
+		// Windows refuses to replace a file another process has open (a reader
+		// such as `chm sessions`), so retry briefly instead of keeping a stale record.
+		for (let attempt = 0; ; attempt++) {
+			try {
+				await rename(temporary, path);
+				return;
+			} catch (error) {
+				const code = (error as NodeJS.ErrnoException).code;
+				if (attempt >= 20 || !(code === "EPERM" || code === "EACCES" || code === "EBUSY")) throw error;
+				await Bun.sleep(25);
+			}
+		}
+	} finally {
+		await unlink(temporary).catch(() => undefined);
+	}
 }
 
 function sessionFile(ctx: ExtensionContext): string | undefined {
@@ -84,6 +100,7 @@ export default function chm(pi: ExtensionAPI) {
 	pi.on("session_start", async (_event, ctx) => {
 		if (ctx.agent.kind === "sub") return;
 		try {
+			current = ctx;
 			process.env.CHM_OMP_SESSION_ID = ctx.sessionManager.getSessionId();
 			const directory = join(stateRoot(), "omp", "sessions");
 			const key = randomBytes(16).toString("hex");
@@ -112,12 +129,17 @@ export default function chm(pi: ExtensionAPI) {
 							const request = JSON.parse(raw.subarray(0, newline).toString("utf8")) as Record<string, unknown>;
 							if (request.secret !== secret) throw new Error("authentication failed");
 							if (typeof request.client_id !== "string" || typeof request.text !== "string") throw new Error("invalid request");
+							// Idle: a plain prompt starts a turn. Running: followUp waits for the
+							// turn to end instead of steering it (omission would steer).
+							const idle = current?.isIdle() ?? false;
 							const duplicate = delivered.has(request.client_id);
 							if (!duplicate) {
 								delivered.add(request.client_id);
-								pi.sendUserMessage(request.text, { attribution: "agent", deliverAs: "nextTurn" });
+								pi.sendUserMessage(request.text, idle
+									? { attribution: "agent" }
+									: { attribution: "agent", deliverAs: "followUp" });
 							}
-							socket.write(JSON.stringify({ ok: true, status: "submitted", duplicate }) + "\n");
+							socket.write(JSON.stringify({ ok: true, status: idle ? "submitted" : "queued", duplicate }) + "\n");
 							socket.end();
 						} catch (error) {
 							pending.delete(socket);
@@ -143,7 +165,7 @@ export default function chm(pi: ExtensionAPI) {
 	});
 	pi.on("session_switch", async (_event, ctx) => {
 		if (ctx.agent.kind === "sub") return;
-		try { process.env.CHM_OMP_SESSION_ID = ctx.sessionManager.getSessionId(); busy = !ctx.isIdle(); await writeRecord(pi, ctx); } catch {}
+		try { current = ctx; process.env.CHM_OMP_SESSION_ID = ctx.sessionManager.getSessionId(); busy = !ctx.isIdle(); await writeRecord(pi, ctx); } catch {}
 	});
 	pi.on("session_shutdown", async (_event, ctx) => {
 		if (ctx.agent.kind === "sub") return;
