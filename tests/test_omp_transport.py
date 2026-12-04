@@ -23,7 +23,11 @@ class OmpTransportTests(unittest.TestCase):
             "version": 1, "pid": 7, "process_start": "100", "session_id": "session-7",
             "endpoint": "synthetic-endpoint", "secret_file": str(self.secret),
         }
-        (self.directory / "7.json").write_text(json.dumps(self.record), encoding="utf-8")
+        record_path = self.directory / "7.json"
+        record_path.write_text(json.dumps(self.record), encoding="utf-8")
+        # The extension writes both files 0600; the transport rejects anything wider on POSIX.
+        for path in (self.secret, record_path):
+            path.chmod(0o600)
 
     def tearDown(self):
         self.temp.cleanup()
