@@ -1,0 +1,179 @@
+"""Portable tests for read-only Claude and OMP session discovery."""
+import datetime as dt
+import json
+import os
+from pathlib import Path
+import stat
+import sys
+import tempfile
+import textwrap
+import unittest
+from unittest import mock
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "src"))
+
+from cross_harness_messenger._platform import ProcessInfo
+from cross_harness_messenger import sessions
+
+
+class SessionsCase(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.root = Path(self.temp.name)
+        self.claude = self.root / "claude"
+        self.omp = self.root / "omp"
+        self.bin = self.root / "bin"
+        self.bin.mkdir()
+        self.now = dt.datetime(2026, 1, 2, 3, 4, tzinfo=dt.timezone.utc)
+
+    def tearDown(self):
+        self.temp.cleanup()
+
+    def executable(self, name, responses):
+        script = self.bin / f"{name}.py"
+        script.write_text(textwrap.dedent(f"""
+            import json, sys
+            responses = {responses!r}
+            key = " ".join(sys.argv[1:])
+            value = responses.get(key)
+            if value is None:
+                print("unexpected: " + key, file=sys.stderr)
+                raise SystemExit(7)
+            print(json.dumps(value))
+        """), encoding="utf-8")
+        if os.name == "nt":
+            wrapper = self.bin / f"{name}.cmd"
+            wrapper.write_text(f'@"{sys.executable}" "{script}" %*\n', encoding="utf-8")
+        else:
+            wrapper = self.bin / name
+            wrapper.write_text(f"#!{sys.executable}\n" + script.read_text(encoding="utf-8"), encoding="utf-8")
+            wrapper.chmod(wrapper.stat().st_mode | stat.S_IXUSR)
+        return str(wrapper)
+
+    def registry(self, pid, session_id, start, **extra):
+        directory = self.claude / "sessions"
+        directory.mkdir(parents=True, exist_ok=True)
+        (directory / f"{pid}.json").write_text(json.dumps({
+            "pid": pid, "sessionId": session_id, "procStart": start, **extra
+        }), encoding="utf-8")
+
+    def transcript(self, session_id, **header):
+        path = self.omp / "agent" / "sessions" / "synthetic" / f"session_{session_id}.jsonl"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps({"sessionId": session_id, **header}) + "\n", encoding="utf-8")
+        timestamp = self.now.timestamp()
+        os.utime(path, (timestamp, timestamp))
+        return path
+
+    @staticmethod
+    def info(pid, start="100"):
+        return ProcessInfo(pid, 1, "claude.exe", start)
+
+    def collect(self, claude_bin, omp_bin, lookup=lambda pid: None, processes=lambda: []):
+        return sessions.collect(
+            claude_root=self.claude, omp_root=self.omp, claude_bin=claude_bin,
+            omp_bin=omp_bin, process_lookup=lookup, process_lister=processes, now=self.now)
+
+    def test_agents_and_registry_merge_without_socket_path(self):
+        self.registry(41, "alpha", "100", cwd="C:/registry", status="waiting",
+                      messagingSocketPath="synthetic-secret-pipe")
+        claude = self.executable("claude", {"agents --json --all": [{
+            "sessionId": "alpha", "pid": 41, "cwd": "C:/work", "name": "builder",
+            "status": "busy", "waitingFor": "input", "startedAt": "2026-01-02T02:04:00Z"
+        }]})
+        omp = self.executable("omp", {"collab list --json": {"version": 1, "hosts": []}})
+        report = self.collect(claude, omp, lambda pid: self.info(pid))
+        row = report["sessions"][0]
+        self.assertEqual(("agents-json", "busy", "C:/work"),
+                         (row["status_source"], row["status"], row["cwd"]))
+        self.assertNotIn("messagingSocketPath", json.dumps(report))
+
+    def test_registry_only_live_stale_and_pid_reuse(self):
+        self.registry(51, "live", "100", status="idle")
+        self.registry(52, "gone", "200")
+        self.registry(53, "reused", "old")
+        claude = self.executable("claude", {"agents --json --all": []})
+        omp = self.executable("omp", {"collab list --json": {"hosts": []}})
+        lookup = lambda pid: self.info(pid, "new" if pid == 53 else "100") if pid != 52 else None
+        rows = {row["provider_task_id"]: row for row in self.collect(claude, omp, lookup)["sessions"]}
+        self.assertEqual(("live", "idle", "registry"),
+                         (rows["live"]["lifecycle_state"], rows["live"]["status"], rows["live"]["status_source"]))
+        for key in ("gone", "reused"):
+            self.assertEqual(("dead", "stale-registry"),
+                             (rows[key]["lifecycle_state"], rows[key]["status"]))
+
+    def test_missing_claude_warns_but_omp_remains(self):
+        self.transcript("omp-live", cwd="C:/project", title="Useful work")
+        omp = self.executable("omp", {
+            "session lease --json -- omp-live": {"held": ["omp-live"], "unknown": []},
+            "collab list --json": {"hosts": []},
+        })
+        report = self.collect(str(self.bin / "absent"), omp)
+        self.assertEqual(["omp-live"], [row["provider_task_id"] for row in report["sessions"]])
+        self.assertTrue(any(warning["provider"] == "claude" for warning in report["warnings"]))
+
+    def test_lease_held_unknown_breadcrumb_and_collab(self):
+        one = self.transcript("held-one", cwd="C:/header", title="Header title")
+        self.transcript("ended-two", cwd="C:/old")
+        breadcrumbs = self.omp / "agent" / "terminal-sessions"
+        breadcrumbs.mkdir(parents=True)
+        (breadcrumbs / "wt-synthetic").write_text(f"C:/breadcrumb\n{one}\n", encoding="utf-8")
+        claude = self.executable("claude", {"agents --json --all": []})
+        omp = self.executable("omp", {
+            "session lease --json -- ended-two held-one": {"held": ["held-one"], "unknown": ["ended-two"]},
+            "collab list --json": {"hosts": [{"sessionId": "held-one", "pid": 71, "busy": False}]},
+        })
+        report = self.collect(claude, omp)
+        self.assertEqual(1, len(report["sessions"]))
+        row = report["sessions"][0]
+        self.assertEqual(("held-one", "idle", "collab", 71, "C:/header"),
+                         (row["provider_task_id"], row["status"], row["status_source"], row["pid"], row["cwd"]))
+
+    def test_all_includes_ended_and_worker_child_is_excluded_from_count(self):
+        self.transcript("held")
+        self.transcript("ended")
+        claude = self.executable("claude", {"agents --json --all": []})
+        omp = self.executable("omp", {
+            "session lease --json -- ended held": {"held": ["held"], "unknown": ["ended"]},
+            "collab list --json": {"hosts": []},
+        })
+        processes = lambda: [
+            ProcessInfo(80, 1, "omp.exe", "1"),
+            ProcessInfo(81, 80, "omp.exe", "2"),
+        ]
+        report = sessions.collect(claude_root=self.claude, omp_root=self.omp, claude_bin=claude,
+                                  omp_bin=omp, include_all=True, process_lister=processes,
+                                  process_lookup=lambda pid: None, now=self.now)
+        states = {row["provider_task_id"]: row["lifecycle_state"] for row in report["sessions"]}
+        self.assertEqual({"ended": "ended", "held": "live"}, states)
+        self.assertFalse(any("does not match" in warning["message"] for warning in report["warnings"]))
+
+    def test_capability_shape_is_discovery_only(self):
+        self.transcript("held")
+        claude = self.executable("claude", {"agents --json --all": []})
+        omp = self.executable("omp", {
+            "session lease --json -- held": {"held": ["held"], "unknown": []},
+            "collab list --json": {"hosts": []},
+        })
+        row = self.collect(claude, omp, processes=lambda: [ProcessInfo(80, 1, "omp", "1")])["sessions"][0]
+        self.assertEqual({"tmux_attach", "app_open", "handoff", "cctrl_restore"}, set(row["action_capabilities"]))
+        for capability in row["action_capabilities"].values():
+            self.assertEqual({"available": False, "reason": "discovery-only"}, capability)
+
+
+class SessionsCliTests(unittest.TestCase):
+    def test_usage_error_is_one(self):
+        with self.assertRaises(SystemExit) as raised:
+            sessions.main(["--days", "-1"])
+        self.assertEqual(1, raised.exception.code)
+
+    def test_json_output(self):
+        document = {"version": 1, "generated_at": "2026-01-01T00:00:00+00:00", "sessions": [], "warnings": []}
+        with mock.patch.object(sessions, "collect", return_value=document), mock.patch("builtins.print") as output:
+            self.assertEqual(0, sessions.main(["--json"]))
+        self.assertEqual(document, json.loads(output.call_args.args[0]))
+
+
+if __name__ == "__main__":
+    unittest.main()

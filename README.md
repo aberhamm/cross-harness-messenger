@@ -79,12 +79,24 @@ chm --help
 chm doctor
 ```
 
-The package installs and imports on Windows, and CI runs its portable tests on `windows-latest`. Today that is all that is supported:
+The package installs and imports on Windows, and CI runs its portable tests on `windows-latest`.
 
-- **Works:** `chm --help`, `chm doctor` (it adds a `platform` warning), importing the library, the wire format and WebSocket framing, and the portable tests in `tests/test_platform.py` and `tests/test_codex_websocket.py`.
-- **Does not work:** every bridge verb (`enable`, `send`, `reply`, `ack`, `status`, `list`, `inbox`, `policy`, `retire`, `stop`, and `chm mcp` tool calls). The daemon, the Claude transport (a private Unix socket with peer-credential checks) and the Codex App Server proxy (select on pipes, process groups) need POSIX. These commands print a one-line JSON error with code `unsupported-platform` and exit 1; they do not traceback. Use macOS, Linux or WSL for the bridge.
-- **Not run on Windows:** the shell-stub based tests (they skip there, with a reason), and the crash-and-retry demo.
+- **Works:** `chm --help`, `chm doctor`, and read-only `chm sessions`; importing the library; the wire format and WebSocket framing; and portable tests.
+- **Does not work:** bridge verbs (`enable`, `send`, `reply`, `ack`, `status`, `list`, `inbox`, `policy`, `retire`, `stop`, and `chm mcp` tool calls). They print a one-line `unsupported-platform` JSON error and exit 1. Run the bridge on macOS or Linux. WSL does not bridge native Windows sessions: its Unix sockets cannot reach native `claude.exe` named pipes or validate Windows PIDs.
+- **Not run on Windows:** POSIX-only tests and the crash-and-retry demo.
 - State directory on Windows: `%LOCALAPPDATA%\chm` (override with `CHM_STATE_DIR`).
+
+## Discover sessions
+
+`chm sessions` gives a read-only overview of Claude Code and OMP sessions on Windows, macOS, or Linux. It never connects to a session or reads peer keys. The default is a compact table; JSON output follows the fleet-v2 row shape so another control plane can consume it.
+
+```sh
+chm sessions
+chm sessions --json
+chm sessions --json --days 30 --claude-bin /path/to/claude --omp-bin /path/to/omp
+```
+
+Claude discovery merges `claude agents --json --all` with its PID registry, validating registry rows against process start identity. OMP discovery checks recent transcript and terminal breadcrumbs against `omp session lease`, and uses Collab status where available. The default transcript window is 14 days; `--all` also includes ended OMP candidates. A missing or failed provider is reported in `warnings` while the other provider still returns rows. `CLAUDE_CONFIG_DIR` selects the Claude root; `CHM_OMP_DIR` selects the OMP root.
 
 ## Five-minute quick-start
 

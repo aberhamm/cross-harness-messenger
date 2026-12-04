@@ -1,7 +1,7 @@
 """The `chm` console script.
 
-Verbs: enable, list, send, reply, ack, status, inbox, policy, retire, stop, mcp, doctor.
-`chm mcp` serves the seven native tools over stdio; `chm doctor` checks the setup.
+Verbs: enable, list, send, reply, ack, status, inbox, policy, retire, stop, mcp, doctor, sessions.
+`chm mcp` serves the native tools; `chm doctor` checks setup; `chm sessions` discovers sessions.
 
 Global options come before the verb: --namespace, --cli, --fallback, --codex-bin,
 --root. The same settings read CHM_NAMESPACE, CHM_CLI, CHM_FALLBACK,
@@ -61,6 +61,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             os.environ["CHM_CODEX_BIN"] = opts["--codex-bin"]
         root = Path(opts["--root"]) if "--root" in opts else None
         return doctor.main(args[index + 1:], root)
+    if verb == "sessions":
+        from . import sessions
+        return sessions.main(args[index + 1:])
     return native_bridge.main(args)
 
 
