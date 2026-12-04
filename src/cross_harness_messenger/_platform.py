@@ -73,11 +73,6 @@ def pid_alive(pid: int) -> bool:
     return True
 
 
-def getuid() -> int:
-    """The POSIX user id; -1 on Windows, where ownership is not checked by uid."""
-    return os.getuid() if hasattr(os, "getuid") else -1
-
-
 def ps_field(pid: int, field: str, timeout: float) -> Optional[str]:
     """`ps -p PID -o FIELD=` in the C locale and UTC, or None (not found, no ps, Windows)."""
     if IS_WINDOWS:
