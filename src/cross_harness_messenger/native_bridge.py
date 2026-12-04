@@ -117,7 +117,7 @@ def native_first(who, target):
     The mailbox is only a fallback, taken when native delivery is impossible
     before anything is sent (see unsent_reason and fallback_to_mailbox).
     """
-    return who.startswith(("codex:", "claude:")) and target.startswith("omp:") or (who.startswith("codex:") and target.startswith("claude:"))
+    return who.startswith("codex:") and target.startswith("claude:")
 
 
 # Native states that mean the message may be, or is, in the recipient's hands.
