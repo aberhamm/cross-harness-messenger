@@ -22,7 +22,7 @@ from urllib.parse import quote, unquote
 import uuid
 
 from .. import namespace as ns
-from .._platform import process_info, require_posix
+from .._platform import IS_WINDOWS, process_info
 
 MAX_FRAME = 1024 * 1024
 MAX_RECORD = 256 * 1024
@@ -66,16 +66,38 @@ def peer_credentials(connection):
 
 def canonical_socket(path):
     value = os.fspath(path)
+    if IS_WINDOWS:
+        from . import _claude_windows as win
+        return win.pipe_path(value)
     if not os.path.isabs(value) or '\x00' in value or value.startswith('//'):
         raise ProtocolError('Expected an absolute local Unix socket path')
     return os.path.abspath(value)  # Claude path.resolve; intentionally not realpath.
 
 
 def key_filename(pid, path):
-    return f'{pid}.{hashlib.sha256(canonical_socket(path).encode()).hexdigest()}.key'
+    value = canonical_socket(path)
+    if IS_WINDOWS:
+        from . import _claude_windows as win
+        value = win.ascii_lower(value)
+    return f'{pid}.{hashlib.sha256(value.encode()).hexdigest()}.key'
 
 
 def _json_read(path, limit=MAX_RECORD, *, private=False):
+    if IS_WINDOWS:
+        from . import _claude_windows as win
+        if private and not win.private_acl(path):
+            raise ProtocolError('Peer key must be private to its owner')
+        try:
+            with open(path, 'rb') as stream:
+                data = stream.read(limit + 1)
+        except OSError:
+            raise
+        if len(data) > limit:
+            raise ProtocolError('Peer metadata exceeds size limit')
+        value = json.loads(data)
+        if not isinstance(value, dict):
+            raise ProtocolError('Expected a JSON object')
+        return value
     fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
     try:
         info = os.fstat(fd)
@@ -109,11 +131,13 @@ def _normalize_record(path, raw, verify_live=True):
         raise ProtocolError('Missing exact session/process identity')
     if verify_live and process_start(pid) != start:
         raise ProtocolError('Peer process exited or changed identity')
-    info = os.lstat(sock)
-    if not stat.S_ISSOCK(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o077:
-        raise ProtocolError('Peer socket is not a private socket owned by this user')
+    if not IS_WINDOWS:
+        info = os.lstat(sock)
+        if not stat.S_ISSOCK(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o077:
+            raise ProtocolError('Peer socket is not a private socket owned by this user')
     return {'pid': pid, 'session_id': session_id, 'name': raw.get('name') or session_id,
             'socket_path': sock, 'socket': sock, 'proc_start': start,
+            'pid_domain': raw.get('pidDomain'), 'version': raw.get('version'),
             'cwd': raw.get('cwd'), 'kind': raw.get('kind'),
             'peer_protocol': raw.get('peerProtocol'), 'peer_features': raw.get('peerFeatures', [])}
 
@@ -140,6 +164,10 @@ def discover_sessions(config_dir=None):
 def _check_directory(path):
     """Existing parents may be sticky /tmp; leaves must be owned and not writable by peers."""
     path = Path(path)
+    if IS_WINDOWS:
+        if not path.is_dir() or path.is_symlink():
+            raise ProtocolError('Metadata directory contains a symlink or non-directory')
+        return
     for component in [*reversed(path.parents), path]:
         info = component.lstat()
         if not stat.S_ISDIR(info.st_mode):
@@ -202,13 +230,16 @@ class ClaudeEndpoint:
             raise ValueError('Bridge name must honestly identify the bridge (chm- or cctrl- prefix)')
         if not ns.is_registry_session(session_id):
             raise ValueError('Use a bridge-specific chm-bridge- (or cctrl-bridge-) session identity')
-        require_posix()
         self.name, self.session_id, self.callback = name, session_id, callback
         self.config_dir = config_path(config_dir).absolute()
-        location = Path(socket_dir or f'/tmp/cc-socks-{os.getuid()}').absolute()
-        self.socket_dir = location.parent.resolve() / location.name
         self.pid = os.getpid()
-        self.socket_path = canonical_socket(self.socket_dir / f'{self.pid}.sock')
+        if IS_WINDOWS:
+            self.socket_dir = None
+            self.socket_path = canonical_socket(rf'\\.\pipe\LOCAL\cc-msg-{secrets.token_hex(16)}')
+        else:
+            location = Path(socket_dir or f'/tmp/cc-socks-{os.getuid()}').absolute()
+            self.socket_dir = location.parent.resolve() / location.name
+            self.socket_path = canonical_socket(self.socket_dir / f'{self.pid}.sock')
         self.address = _address(self.socket_path)
         self.record = None
         self._token = secrets.token_hex(16)
@@ -216,7 +247,6 @@ class ClaudeEndpoint:
         self._stop = threading.Event()
         self._server = self._thread = self._connection = None
         self.errors = []
-
     @property
     def owned_resources(self):
         """Snapshot exact acquired identities, including resources whose cleanup failed."""
@@ -233,6 +263,11 @@ class ClaudeEndpoint:
 
     def _publish(self, path, value):
         data = json.dumps(value, ensure_ascii=True, separators=(',', ':')).encode() + b'\n'
+        if IS_WINDOWS:
+            from . import _claude_windows as win
+            win.publish_private(path, data)
+            self._remember(path)
+            return
         fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
         info = os.fstat(fd)
         self._owned[Path(path)] = (info.st_dev, info.st_ino)
@@ -251,44 +286,85 @@ class ClaudeEndpoint:
             raise RuntimeError('Endpoint cannot be inherited across fork')
         self._stop.clear()
         try:
-            _ensure_directory(self.config_dir / 'sessions')
-            _ensure_directory(self.socket_dir)
-            if len(os.fsencode(self.socket_path)) > 103:
-                raise ProtocolError('Unix socket path exceeds supported portable length')
+            directory = self.config_dir / 'sessions'
+            _ensure_directory(directory)
             start = process_start(self.pid)
             if start is None:
                 raise ProtocolError('Own process identity is unavailable')
-            self._server = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-            self._server.bind(self.socket_path)  # Never unlink or replace a preexisting socket.
-            self._remember(self.socket_path)
-            os.chmod(self.socket_path, 0o600)
-            self._server.listen(16)
-            self._server.settimeout(0.2)
-            directory = self.config_dir / 'sessions'
-            self._publish(directory / key_filename(self.pid, self.socket_path),
-                          {'peerToken': self._token, 'procStart': start})
+            if IS_WINDOWS:
+                from . import _claude_windows as win
+                self._sweep_stale_keys(directory)
+                self._server = win.create_pipe(self.socket_path)
+                self._publish(directory / key_filename(self.pid, self.socket_path),
+                              {'peerToken': self._token, 'procStartFt': start,
+                               'pidDomain': self._pid_domain()})
+            else:
+                _ensure_directory(self.socket_dir)
+                if len(os.fsencode(self.socket_path)) > 103:
+                    raise ProtocolError('Unix socket path exceeds supported portable length')
+                self._server = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+                self._server.bind(self.socket_path)  # Never unlink or replace a preexisting socket.
+                self._remember(self.socket_path)
+                os.chmod(self.socket_path, 0o600)
+                self._server.listen(16)
+                self._server.settimeout(0.2)
+                self._publish(directory / key_filename(self.pid, self.socket_path),
+                              {'peerToken': self._token, 'procStart': start})
             self.record = {'pid': self.pid, 'name': self.name, 'kind': 'daemon',
                            'sessionId': self.session_id, 'cwd': os.getcwd(),
                            'startedAt': int(time.time() * 1000), 'procStart': start,
                            'messagingSocketPath': self.socket_path, 'status': 'idle',
                            'peerProtocol': 1, 'peerFeatures': []}
             self._publish(directory / f'{self.pid}.json', self.record)
-            self._thread = threading.Thread(target=self._serve, name='chm-claude-inbox', daemon=True)
+            target = self._serve_windows if IS_WINDOWS else self._serve
+            self._thread = threading.Thread(target=target, name='chm-claude-inbox', daemon=True)
             self._thread.start()
             return self
         except BaseException:
             self.close()
             raise
 
-    def close(self):
-        self._stop.set()
-        for connection in (self._connection, self._server):
-            if connection is not None:
+    def _pid_domain(self):
+        for record in discover_sessions(self.config_dir):
+            if record.get('pid_domain'):
+                return record['pid_domain']
+        return 'windows'
+
+    @staticmethod
+    def _sweep_stale_keys(directory):
+        for path in directory.glob('[1-9]*.*.key'):
+            match = re.match(r'([1-9][0-9]*)\.', path.name)
+            if match and process_start(int(match.group(1))) is None:
                 try:
-                    connection.shutdown(socket.SHUT_RDWR)
+                    path.unlink()
                 except OSError:
                     pass
-                connection.close()
+
+    def close(self):
+        self._stop.set()
+        if IS_WINDOWS:
+            from . import _claude_windows as win
+            # A blocking ConnectNamedPipe is not reliably interrupted by closing
+            # its handle from another thread. A local connection wakes it first.
+            wake = None
+            if self._server is not None:
+                try:
+                    wake = win.open_pipe(self.socket_path)
+                except OSError:
+                    pass
+            if wake is not None:
+                try:
+                    win.close(wake)
+                except OSError:
+                    pass
+        else:
+            for connection in (self._connection, self._server):
+                if connection is not None:
+                    try:
+                        connection.shutdown(socket.SHUT_RDWR)
+                    except OSError:
+                        pass
+                    connection.close()
         if self._thread is not None and self._thread is not threading.current_thread():
             self._thread.join(timeout=4)
             if self._thread.is_alive():
@@ -323,7 +399,7 @@ class ClaudeEndpoint:
         return live
 
     def _sender(self, frame, pid, uid):
-        if uid != os.getuid() or pid <= 1:
+        if pid <= 1 or (not IS_WINDOWS and uid != os.getuid()):
             raise ProtocolError('Native peer is not a process owned by this user')
         path = self.config_dir / 'sessions' / f'{pid}.json'
         live = _normalize_record(path, _json_read(path))
@@ -354,7 +430,43 @@ class ClaudeEndpoint:
             finally:
                 self._connection = None
 
-    def _receive(self, connection, pid, uid):
+    def _serve_windows(self):
+        from . import _claude_windows as win
+        first = True
+        while not self._stop.is_set():
+            connection = self._server if first else None
+            first = False
+            try:
+                if connection is None:
+                    connection = win.create_pipe(self.socket_path, first=False)
+                self._server = connection
+                win.connect_pipe(connection)
+                self._connection = connection
+                pid = win.client_pid(connection)
+                self._receive_windows(connection, pid)
+            except (OSError, ValueError, TypeError) as exc:
+                if not self._stop.is_set():
+                    self._error(exc)
+            except Exception as exc:
+                self._error(exc)
+            finally:
+                self._connection = None
+                if connection is not None:
+                    try:
+                        win.disconnect(connection)
+                    except OSError:
+                        pass
+                    try:
+                        win.close(connection)
+                    except OSError:
+                        pass
+                self._server = None
+
+    def _receive_windows(self, connection, pid):
+        from . import _claude_windows as win
+        self._receive_stream(lambda: win.read_chunk(connection), pid, None)
+
+    def _receive_stream(self, read_chunk, pid, uid):
         buffer, authenticated, count, total = bytearray(), False, 0, 0
         deadline = time.monotonic() + 3
         def consume(line):
@@ -375,11 +487,9 @@ class ClaudeEndpoint:
             sender = self._sender(frame, pid, uid)
             self.callback(frame, sender)
         while not self._stop.is_set():
-            remaining = deadline - time.monotonic()
-            if remaining <= 0:
+            if time.monotonic() >= deadline:
                 raise TimeoutError('Native connection deadline exceeded')
-            connection.settimeout(remaining)
-            data = connection.recv(65536)
+            data = read_chunk()
             if not data:
                 if buffer:
                     consume(bytes(buffer))
@@ -392,6 +502,8 @@ class ClaudeEndpoint:
                 line, _, rest = buffer.partition(b'\n')
                 buffer = bytearray(rest)
                 consume(bytes(line))
+    def _receive(self, connection, pid, uid):
+        self._receive_stream(lambda: connection.recv(65536), pid, uid)
 
     def send(self, target, text, *, msg_id=None):
         if not isinstance(text, str) or not text.strip():
@@ -423,23 +535,38 @@ class ClaudeEndpoint:
             live = self._target(target)
             key = _json_read(self.config_dir / 'sessions' / key_filename(live['pid'], live['socket_path']), 4096, private=True)
             token = key.get('peerToken')
-            if not isinstance(token, str) or not re.fullmatch('[0-9a-f]{32}', token) or key.get('procStart') != live['proc_start']:
+            start_key = 'procStartFt' if IS_WINDOWS else 'procStart'
+            if (not isinstance(token, str) or not re.fullmatch('[0-9a-f]{32}', token)
+                    or key.get(start_key) != live['proc_start']):
                 raise ProtocolError('Recipient peer key does not match its current process')
             packet = (json.dumps({'type': 'auth', 'token': token}, separators=(',', ':')) + '\n' +
                       json.dumps({**frame, 'session_id': live['session_id']}, ensure_ascii=True, separators=(',', ':')) + '\n').encode()
             if len(packet) > MAX_FRAME:
                 raise ProtocolError('Native frame exceeds 1 MiB encoded limit')
-            with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as connection:
-                connection.settimeout(5)
-                connection.connect(live['socket_path'])
-                pid, uid = peer_credentials(connection)
-                if (pid, uid) != (live['pid'], os.getuid()) or process_start(pid) != live['proc_start']:
-                    raise ProtocolError('Connected endpoint identity differs from selected peer')
-                writing = True
-                connection.sendall(packet)
-                if sys.platform == 'darwin':
-                    time.sleep(0.15)  # Match native sender's peer-credential lifetime window.
-                connection.shutdown(socket.SHUT_WR)
+            if IS_WINDOWS:
+                from . import _claude_windows as win
+                connection = win.open_pipe(live['socket_path'])
+                try:
+                    pid = win.server_pid(connection)
+                    if pid != live['pid'] or process_start(pid) != live['proc_start']:
+                        raise ProtocolError('Connected endpoint identity differs from selected peer')
+                    writing = True
+                    win.write_all(connection, packet)
+                    win.flush(connection)
+                finally:
+                    win.close(connection)
+            else:
+                with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as connection:
+                    connection.settimeout(5)
+                    connection.connect(live['socket_path'])
+                    pid, uid = peer_credentials(connection)
+                    if (pid, uid) != (live['pid'], os.getuid()) or process_start(pid) != live['proc_start']:
+                        raise ProtocolError('Connected endpoint identity differs from selected peer')
+                    writing = True
+                    connection.sendall(packet)
+                    if sys.platform == 'darwin':
+                        time.sleep(0.15)  # Match native sender's peer-credential lifetime window.
+                    connection.shutdown(socket.SHUT_WR)
             return {**result, 'status': 'submitted', 'reason': 'Transferred to native inbox; handling is unconfirmed'}
         except (OSError, ValueError, TypeError) as exc:
             return {**result, 'status': 'ambiguous' if writing else 'failed', 'reason': type(exc).__name__}

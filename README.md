@@ -78,10 +78,11 @@ chm --help
 chm doctor
 ```
 
-The package installs and imports on Windows, and CI runs portable tests on `windows-latest`.
+The package runs natively on Windows, including Claude Code's authenticated named-pipe inbox and the OMP extension transport.
 
-- **Works:** OMP extension delivery and bridge control, `chm sessions`, help and doctor.
-- **Does not work:** sending to a `claude:` recipient. Claude's native Windows transport is not implemented and returns `unsupported-platform`. WSL cannot reach native Windows sessions.
+- **Works:** sending to `claude:` and `omp:` recipients, reverse Claude replies/status frames, bridge control, `chm sessions`, help and doctor.
+- Claude's Windows wire protocol is undocumented and pinned to the build verified live, Claude Code 2.1.336. `chm doctor` warns when the installed version differs.
+- WSL cannot reach native Windows sessions; run chm with native Windows Python.
 - State directory: `%LOCALAPPDATA%\chm` (override with `CHM_STATE_DIR`).
 
 ## Discover sessions
@@ -100,7 +101,7 @@ Claude discovery merges `claude agents --json --all` with its PID registry, vali
 
 Copy `extensions/omp/chm.ts` to `~/.omp/agent/extensions/chm.ts` (on PowerShell: `New-Item -ItemType Directory -Force ~/.omp/agent/extensions; Copy-Item extensions/omp/chm.ts ~/.omp/agent/extensions/chm.ts`). Restart OMP; already-running sessions do not load newly installed extensions. For a one-off test use `omp -e extensions/omp/chm.ts`.
 
-The extension registers only top-level sessions, writes metadata under chm's state directory, and owns an authenticated named pipe (Windows) or Unix socket. `chm sessions --json` reports `status_source: "extension"` and `busy`/`idle`. Address it as `omp:SESSION_ID`; Claude and Codex may send to OMP. OMP may send to Codex and OMP. OMP-to-Claude remains unavailable on Windows.
+The extension registers only top-level sessions, writes metadata under chm's state directory, and owns an authenticated named pipe (Windows) or Unix socket. `chm sessions --json` reports `status_source: "extension"` and `busy`/`idle`. Address it as `omp:SESSION_ID`; Claude, Codex and OMP can send through their available native transports.
 
 ## Five-minute quick-start
 
@@ -163,8 +164,8 @@ PASS: crash, restart, retry: 1 delivery, 0 duplicates.
 - Local machine only.
 - OMP requires the bundled extension and OMP 19.x. Existing sessions pick it up only after restart.
 - **Linux:** process identity uses procps `ps`; Linux transport has CI coverage but limited live verification.
-- On Windows, Claude recipients remain unsupported; OMP recipients work.
-- The Claude transport relies on an undocumented, version-pinned socket protocol. See `chm doctor` and [docs/findings/](docs/findings/).
+- **Windows:** Claude's authenticated named-pipe protocol is verified against Claude Code 2.1.336 only; upgrades require re-verification. No ordinary accepted message emits a positive `delivered` receipt.
+- The Claude transport relies on an undocumented, version-pinned socket/named-pipe protocol. See `chm doctor` and [docs/findings/](docs/findings/).
 - Python 3.9 is the floor.
 - Messages are limited to 512 KiB of UTF-8 text; a native frame to Claude is limited to 1 MiB.
 

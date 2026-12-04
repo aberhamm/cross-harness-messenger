@@ -115,11 +115,12 @@ class UnsupportedPlatformTests(unittest.TestCase):
         report = doctor.run_checks(timeout=5)
         self.assertIn("python", [c["id"] for c in report["checks"]])
 
-    def test_doctor_warns_about_the_platform_on_windows(self):
+    def test_doctor_reports_native_windows_transport_version(self):
         with mock.patch.object(doctor, "IS_WINDOWS", True):
             report = doctor.run_checks(timeout=5)
         platform = [c for c in report["checks"] if c["id"] == "platform"]
-        self.assertEqual("warn", platform[0]["status"])
+        self.assertEqual("ok", platform[0]["status"])
+        self.assertEqual("2.1.336", platform[0]["verified_version"])
 
 
 class StatePathTests(unittest.TestCase):

@@ -1,7 +1,7 @@
 > **Provenance.** Imported from `docs/findings/native-agent-messaging-claude.md` in https://github.com/aberhamm/cctrl at commit 39e5fe5 (MIT),
 > where it was written as investigation notes for cctrl's bridge. Edited for this repository: cctrl-specific sections,
 > internal paths, private machine names and local thread ids were removed. The provider findings are unchanged and are
-> pinned to Claude Code 2.1.325 and Codex 0.167.0. Re-verify them before relying on them for a newer build.
+> Windows named-pipe findings are pinned to Claude Code 2.1.336; the earlier Unix findings are pinned to Claude Code 2.1.325 and Codex 0.167.0. Re-verify them before relying on newer builds.
 
 # Claude Code messaging wire reference
 
@@ -110,6 +110,16 @@ therefore needs a persistent inbound endpoint, verified routing ownership, and
 mapping to the actual recipient. Arbitrary callback paths are not
 automatically accepted: socket namespace and cross-default-directory reply
 checks apply.
+
+### Native Windows named pipes (verified with Claude Code 2.1.336)
+
+Windows registry records advertise `\\.\pipe\LOCAL\cc-msg-<32 lowercase hex>` and include `procStart` as the process FILETIME creation value plus `pidDomain`. The sibling key is `<pid>.<sha256(pipe path with ASCII A-Z lowercased)>.key` and contains `peerToken`, `procStartFt`, and `pidDomain`; `procStartFt` equals the registry `procStart`. Read recipient tokens only in memory and reject key files whose DACL grants access to a principal other than the current user, SYSTEM, or Administrators.
+
+Connect with `CreateFileW` using `GENERIC_READ|GENERIC_WRITE`, no sharing, `OPEN_EXISTING`, and `SECURITY_SQOS_PRESENT|SECURITY_IDENTIFICATION`. Before writing, verify `GetNamedPipeServerProcessId` and the process creation time against the selected registry record. Send the auth JSON line first and then the existing user frame. Claude returns no bytes on this connection. A completed write means only `submitted`; a failure before writing is `failed`, and a failure after writing starts is `ambiguous`. Never retry the ambiguous attempt.
+
+Replies and status frames use a reverse connection. The sender address must be `uds:\\.\pipe\LOCAL\cc-msg-<32 hex>` in both `from` locations; Claude rejects other pipe names. Publish the sender's own key with its process creation time and a compatible `pidDomain`, and create the pipe with `PIPE_REJECT_REMOTE_CLIENTS`, `FILE_FLAG_FIRST_PIPE_INSTANCE` on the first instance, and a DACL restricted to the current user, SYSTEM, and Administrators. Verify every connector through `GetNamedPipeClientProcessId`, its creation time, and its selected Claude registry record before accepting frames.
+
+Observed reverse traffic included user replies and `peer_message_status` with `status: held` and `orig_msg_id` for a `from-mode="bypass"` sender targeting a manual-mode session. The wrapper `from-mode` must be `bypass` or `prompting`. No positive receipt was emitted for an ordinary accepted message; do not synthesize `delivered`. Apply `held`, `denied`, `refused`, `dropped`, `expired`, or `delivered` only when an actual correlated status frame arrives.
 
 Idle subscription is a separate control operation:
 

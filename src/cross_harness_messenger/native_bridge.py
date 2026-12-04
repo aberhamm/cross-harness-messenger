@@ -846,16 +846,15 @@ class Daemon:
         key = hashlib.sha256(who.encode()).hexdigest()[:24]
         self.control_path = store.root / (key + (".pipe" if IS_WINDOWS else ".sock"))
         self.lock_path = store.root / (key + ".lock")
+        current = ns.current()
         if IS_WINDOWS:
-            namespace = re.sub(r"[^a-z0-9]", "", ns.current().name)
+            namespace = re.sub(r"[^a-z0-9]", "", current.name)
             self.control_name = rf"\\.\pipe\{namespace}-{key}"
-            self.native = _NoNative()
         else:
-            from .transports.claude import ClaudeEndpoint
             self.control_name = str(self.control_path)
-            current = ns.current()
-            self.native = ClaudeEndpoint(current.endpoint_prefix + who.replace(":", "-")[:60], current.registry_prefix + key, self.receive,
-                                         socket_dir=ns.env_get("SOCKET_DIR"))
+        from .transports.claude import ClaudeEndpoint
+        self.native = ClaudeEndpoint(current.endpoint_prefix + who.replace(":", "-")[:60], current.registry_prefix + key,
+                                     self.receive, socket_dir=ns.env_get("SOCKET_DIR"))
 
     def receive(self, frame, sender):
         # Persist native input before returning to the listener. A crash after

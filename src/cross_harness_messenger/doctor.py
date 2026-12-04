@@ -25,6 +25,7 @@ from ._platform import IS_WINDOWS
 
 PYTHON_MIN = (3, 9)
 CLAUDE_BASELINE = (2, 1, 325)
+CLAUDE_WINDOWS_VERIFIED = (2, 1, 336)
 CODEX_BASELINE = (0, 167, 0)
 DEFAULT_TIMEOUT = 5.0
 
@@ -88,6 +89,17 @@ def check_tool(name: str, baseline: Tuple[int, int, int], override: Optional[str
     return _check(check_id, "ok", f"{name} {_fmt(version)} is newer than the verified baseline {_fmt(baseline)}; "
                   "the wire protocol is version-pinned, so re-check after upgrades", path=path,
                   version=_fmt(version), baseline=_fmt(baseline))
+
+
+def check_claude(timeout: float) -> Dict[str, Any]:
+    baseline = CLAUDE_WINDOWS_VERIFIED if IS_WINDOWS else CLAUDE_BASELINE
+    item = check_tool("claude", baseline, os.environ.get("CHM_CLAUDE_BIN") or None, timeout)
+    if IS_WINDOWS and item.get("version") and item["version"] != _fmt(baseline):
+        item["status"] = "warn"
+        item["summary"] = (f"claude {item['version']} differs from Windows transport's verified version "
+                           f"{_fmt(baseline)}; re-verify the named-pipe wire protocol")
+        item["verified_version"] = _fmt(baseline)
+    return item
 
 
 def check_state_dir(root: Path) -> Dict[str, Any]:
@@ -211,16 +223,16 @@ def run_checks(timeout: float = DEFAULT_TIMEOUT, root: Optional[Path] = None) ->
     state_root = root or ns.current().state_root()
     checks = [
         check_python(),
-        check_tool("claude", CLAUDE_BASELINE, os.environ.get("CHM_CLAUDE_BIN") or None, timeout),
+        check_claude(timeout),
         check_tool("codex", CODEX_BASELINE, ns.env_get("CODEX_BIN") or None, timeout),
         check_state_dir(state_root),
         check_daemon(state_root),
         check_inbound(),
     ]
     if IS_WINDOWS:
-        checks.insert(1, _check("platform", "warn", "Windows: `chm doctor`, `chm --help` and the library import work; "
-                                "the messaging bridge itself (daemon, Claude socket, Codex proxy) is not supported",
-                                "run the bridge on macOS, Linux or WSL"))
+        checks.insert(1, _check("platform", "ok", "Windows native messaging is enabled; Claude named-pipe transport "
+                                f"is verified against {_fmt(CLAUDE_WINDOWS_VERIFIED)}",
+                                verified_version=_fmt(CLAUDE_WINDOWS_VERIFIED)))
     tools_missing = all(c["status"] == "warn" and "not found" in c["summary"] for c in checks if c["id"] in ("claude", "codex"))
     report: Dict[str, Any] = {"ok": not any(c["status"] == "fail" for c in checks), "checks": checks}
     if tools_missing:
