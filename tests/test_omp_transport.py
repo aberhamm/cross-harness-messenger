@@ -1,4 +1,5 @@
 """Synthetic coverage for the authenticated OMP extension transport."""
+import datetime as dt
 import json
 from pathlib import Path
 import tempfile
@@ -53,6 +54,23 @@ class OmpTransportTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "stale; nothing submitted"):
                 omp.deliver("session-7", "body", "00000000-0000-4000-8000-000000000008", self.root)
         exchange.assert_not_called()
+
+    def test_approximate_start_tolerates_slow_runtime_startup(self):
+        # Bun's uptime starts after the OS creates the process, so the recorded
+        # estimate trails the real start by the load time.
+        record = {"process_started_at": "2026-12-10T22:08:06.940Z"}
+        windows = omp.sys.platform == "win32"
+        def matches(iso):
+            moment = dt.datetime.fromisoformat(iso)
+            if windows:
+                start = str(int(moment.timestamp() * 10_000_000) + 116444736000000000)
+            else:
+                start = moment.strftime("%a %b %d %H:%M:%S %Y")
+            return omp.process_matches(ProcessInfo(7, 1, "omp.exe", start), record)
+        self.assertTrue(matches("2026-12-10T22:08:02+00:00"))   # 4.9 s slow start: live
+        self.assertTrue(matches("2026-12-10T22:08:07+00:00"))   # within clock skew
+        self.assertFalse(matches("2026-12-10T22:08:30+00:00"))  # started after the record: reused PID
+        self.assertFalse(matches("2026-12-10T21:58:00+00:00"))  # implausibly early
 
     def test_broken_connection_is_ambiguous(self):
         current = ProcessInfo(7, 1, "omp.exe", "100")

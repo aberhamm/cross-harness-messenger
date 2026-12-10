@@ -13,6 +13,14 @@ from .._platform import process_info
 
 _MAX_RECORD = 64 * 1024
 _MAX_REPLY = 1024 * 1024
+# The extension estimates its start as now - process.uptime(). Bun's uptime
+# clock starts when the runtime initializes, after the OS has created the
+# process, so the estimate lands late by the executable's load time (seen at
+# 4.6 s on Windows). A reused PID can only belong to a process that started
+# after the original wrote its record, so an OS start that precedes the
+# estimate is safe to accept; only the small forward slack covers clock skew.
+_START_EARLY_SLACK = 120.0
+_START_LATE_SLACK = 2.0
 
 
 def _read_private(path: Path) -> Dict[str, Any]:
@@ -45,7 +53,7 @@ def process_matches(current: Any, record: Dict[str, Any]) -> bool:
             actual = (int(current.start) - 116444736000000000) / 10_000_000
         else:
             actual = dt.datetime.strptime(current.start, "%a %b %d %H:%M:%S %Y").replace(tzinfo=dt.timezone.utc).timestamp()
-        return abs(actual - observed) < 2
+        return -_START_EARLY_SLACK < actual - observed < _START_LATE_SLACK
     except (ValueError, OverflowError):
         return False
 
