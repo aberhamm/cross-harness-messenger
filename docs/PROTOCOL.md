@@ -164,4 +164,5 @@ A router is used only for a Codex to Claude send where native delivery was impos
 - Incoming Claude status frames pass through a bounded in-memory queue of 256 (`Daemon.__init__`). A frame arriving when it is full is dropped and recorded as an endpoint error, so a row may stay at an older status.
 - Delivery to Claude is `submitted` (a socket write). It is not proof the recipient saw or admitted it.
 - OMP acceptance is `submitted`, not handled. Delivery is queued as OMP's documented `nextTurn`, so it never steers work already streaming. Same-id retries are durably deduplicated in the ledger and also suppressed by the live extension. A lost endpoint reply is `ambiguous` and never replayed blind.
-- Stale OMP registry records are labelled `stale-registry`; discovery does not delete them.
+- Stale OMP registry records are labelled `stale-registry` and listed only with `chm sessions --all`; discovery does not delete them. A session whose record is stale but whose lease is still held is reported live from the lease.
+- `chm sessions` omits Claude registry entries owned by a chm or cctrl bridge daemon (`<ns>-bridge-` session ids); they are endpoints, not sessions.

@@ -12,6 +12,7 @@ import subprocess
 import sys
 from typing import Any, Callable, Dict, Iterable, List, Optional, Sequence, Tuple
 
+from . import namespace as ns
 from ._platform import ProcessInfo, list_processes, process_info
 from .transports.omp import process_matches, registry_dir
 
@@ -134,7 +135,7 @@ def collect_claude(root: Path, binary: str,
     else:
         for item in _agent_items(agents):
             session_id = _text(item.get("sessionId") or item.get("session_id") or item.get("id"))
-            if not session_id:
+            if not session_id or ns.is_registry_session(session_id):
                 continue
             status = _text(item.get("status")) or "unknown"
             rows[session_id] = _row(
@@ -163,6 +164,9 @@ def collect_claude(root: Path, binary: str,
         expected = record.get("procStart")
         if not session_id or pid is None:
             warnings.append(_warning("claude", f"ignored registry {path.name}: missing sessionId or pid"))
+            continue
+        if ns.is_registry_session(session_id):
+            # A chm/cctrl bridge daemon's own Claude endpoint, not a user session.
             continue
         current = info(pid)
         valid = (current is not None and isinstance(current.start, str) and isinstance(expected, str)
@@ -328,27 +332,30 @@ def collect_omp(root: Path, binary: str, days: int, include_all: bool,
     rows: List[Dict[str, Any]] = []
     for session_id, candidate in candidates.items():
         record = extension.get(session_id)
-        live = bool(record and record["valid"]) or session_id in held
-        if not live and not include_all and not record:
+        valid = bool(record and record["valid"])
+        live = valid or session_id in held
+        # A record whose process is gone is a leftover, not a session: shown
+        # only with --all, like any other ended candidate.
+        if not live and not include_all:
             continue
+        current = record if valid else None
         host = hosts.get(session_id, {})
         busy = host.get("busy")
-        if record:
-            valid = bool(record["valid"])
-            status = ("busy" if record.get("busy") else "idle") if valid else "stale-registry"
-            source = "extension"
-            lifecycle = "live" if valid else "dead"
-            confidence = "high"
+        if current:
+            status = "busy" if current.get("busy") else "idle"
+            source, lifecycle, confidence = "extension", "live", "high"
         elif live and isinstance(busy, bool):
             status, source, lifecycle, confidence = ("busy" if busy else "idle"), "collab", "live", "high"
         elif live:
             status, source, lifecycle, confidence = "unknown", "lease", "live", "high"
+        elif record:
+            status, source, lifecycle, confidence = "stale-registry", "extension", "dead", "high"
         else:
             status, source, lifecycle, confidence = "ended", "lease", "ended", "medium"
         rows.append(_row(
-            "omp", session_id, cwd=_text(record.get("cwd")) if record else (_text(host.get("cwd")) or candidate.get("cwd")),
-            name=_text(record.get("model")) if record else _text(host.get("name") or host.get("model")), title=candidate.get("title"),
-            pid=_integer(record.get("pid")) if record else _integer(host.get("pid")), status=status, status_source=source,
+            "omp", session_id, cwd=_text(current.get("cwd")) if current else (_text(host.get("cwd")) or candidate.get("cwd")),
+            name=_text(current.get("model")) if current else _text(host.get("name") or host.get("model")), title=candidate.get("title"),
+            pid=_integer(current.get("pid")) if current else _integer(host.get("pid")), status=status, status_source=source,
             lifecycle_state=lifecycle, confidence=confidence,
             transcript=candidate.get("transcript"), started_at=candidate.get("started_at"),
             last_activity_at=candidate.get("last_activity_at")))
@@ -440,7 +447,7 @@ class _Parser(argparse.ArgumentParser):
 def main(argv: Optional[Sequence[str]] = None) -> int:
     parser = _Parser(prog="chm sessions", description="Discover Claude Code and OMP sessions read-only.")
     parser.add_argument("--json", action="store_true", dest="json_output")
-    parser.add_argument("--all", action="store_true", help="include ended OMP sessions")
+    parser.add_argument("--all", action="store_true", help="include ended OMP sessions and stale extension records")
     parser.add_argument("--claude-bin", default=os.environ.get("CHM_CLAUDE_BIN", "claude"))
     parser.add_argument("--omp-bin", default=os.environ.get("CHM_OMP_BIN", "omp"))
     parser.add_argument("--days", type=int, default=14)

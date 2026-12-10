@@ -95,7 +95,7 @@ chm sessions --json
 chm sessions --json --days 30 --claude-bin /path/to/claude --omp-bin /path/to/omp
 ```
 
-Claude discovery merges `claude agents --json --all` with its PID registry, validating registry rows against process start identity. OMP discovery checks recent transcript and terminal breadcrumbs against `omp session lease`, and uses Collab status where available. The default transcript window is 14 days; `--all` also includes ended OMP candidates. A missing or failed provider is reported in `warnings` while the other provider still returns rows. `CLAUDE_CONFIG_DIR` selects the Claude root; `CHM_OMP_DIR` selects the OMP root.
+Claude discovery merges `claude agents --json --all` with its PID registry, validating registry rows against process start identity; bridge daemon endpoints (`chm-bridge-*`, `cctrl-bridge-*`) are not listed. OMP discovery checks recent transcript and terminal breadcrumbs against `omp session lease`, and uses Collab status where available. The default transcript window is 14 days; `--all` also includes ended OMP candidates and extension records whose process is gone (`stale-registry`). A missing or failed provider is reported in `warnings` while the other provider still returns rows. `CLAUDE_CONFIG_DIR` selects the Claude root; `CHM_OMP_DIR` selects the OMP root.
 
 ### Install the OMP extension
 

@@ -78,11 +78,12 @@ class SessionsCase(unittest.TestCase):
     def info(pid, start="100"):
         return ProcessInfo(pid, 1, "claude.exe", start)
 
-    def collect(self, claude_bin, omp_bin, lookup=lambda pid: None, processes=lambda: []):
+    def collect(self, claude_bin, omp_bin, lookup=lambda pid: None, processes=lambda: [], include_all=False):
         with mock.patch.dict(os.environ, {"CHM_STATE_DIR": str(self.state)}):
             return sessions.collect(
                 claude_root=self.claude, omp_root=self.omp, claude_bin=claude_bin,
-                omp_bin=omp_bin, process_lookup=lookup, process_lister=processes, now=self.now)
+                omp_bin=omp_bin, process_lookup=lookup, process_lister=processes, now=self.now,
+                include_all=include_all)
 
     def omp_registry(self, pid, session_id, start, *, busy=False):
         directory = self.state / "omp" / "sessions"
@@ -112,14 +113,25 @@ class SessionsCase(unittest.TestCase):
         self.assertEqual(("extension", "idle", "high"),
                          (rows["idle-extension"]["status_source"], rows["idle-extension"]["status"], rows["idle-extension"]["confidence"]))
 
-    def test_omp_stale_extension_registry_is_labelled_and_retained(self):
+    def test_omp_stale_extension_registry_is_hidden_unless_all_and_retained(self):
         path = self.omp_registry(63, "stale-extension", "old")
+        self.omp_registry(65, "restarted", "old")
         claude = self.executable("claude", {"agents --json --all": []})
         omp = self.executable("omp", {
-            "session lease --json -- stale-extension": {"held": [], "unknown": ["stale-extension"]},
+            "session lease --json -- restarted stale-extension": {"held": ["restarted"], "unknown": ["stale-extension"]},
             "collab list --json": {"hosts": []},
         })
-        row = self.collect(claude, omp, lambda pid: ProcessInfo(pid, 1, "omp.exe", "new"))["sessions"][0]
+        def lookup(pid):
+            return ProcessInfo(pid, 1, "omp.exe", "new")
+
+        rows = {row["provider_task_id"]: row for row in self.collect(claude, omp, lookup)["sessions"]}
+        # The lease still proves the session is live; the dead record's pid is not reported.
+        self.assertEqual(["restarted"], list(rows))
+        self.assertEqual(("unknown", "lease", "live", None),
+                         (rows["restarted"]["status"], rows["restarted"]["status_source"],
+                          rows["restarted"]["lifecycle_state"], rows["restarted"]["pid"]))
+        rows = {row["provider_task_id"]: row for row in self.collect(claude, omp, lookup, include_all=True)["sessions"]}
+        row = rows["stale-extension"]
         self.assertEqual(("stale-registry", "extension", "dead", "high"),
                          (row["status"], row["status_source"], row["lifecycle_state"], row["confidence"]))
         self.assertTrue(path.exists())
@@ -180,6 +192,16 @@ class SessionsCase(unittest.TestCase):
         for key in ("gone", "reused"):
             self.assertEqual(("dead", "stale-registry"),
                              (rows[key]["lifecycle_state"], rows[key]["status"]))
+
+    def test_bridge_daemon_endpoints_are_not_listed_as_claude_sessions(self):
+        self.registry(54, "user-session", "100")
+        self.registry(55, "chm-bridge-0123456789abcdef01234567", "100", name="chm-omp-session", kind="daemon")
+        self.registry(56, "cctrl-bridge-0123456789abcdef01234567", "100", kind="daemon")
+        claude = self.executable("claude", {"agents --json --all": [
+            {"sessionId": "chm-bridge-0123456789abcdef01234567", "status": "idle", "pid": 55}]})
+        omp = self.executable("omp", {"collab list --json": {"hosts": []}})
+        rows = self.collect(claude, omp, self.info)["sessions"]
+        self.assertEqual(["user-session"], [row["provider_task_id"] for row in rows])
 
     def test_missing_claude_warns_but_omp_remains(self):
         self.transcript("omp-live", cwd="C:/project", title="Useful work")
