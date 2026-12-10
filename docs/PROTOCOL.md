@@ -10,7 +10,7 @@ An actor is `claude:SESSION_ID`, `codex:THREAD_ID`, or `omp:SESSION_ID` (`native
 
 A caller's actor comes from `CLAUDE_CODE_SESSION_ID`, `CODEX_THREAD_ID`/`CODEX_SESSION_ID`, or `CHM_OMP_SESSION_ID`; Claude ancestor registry lookup is the fallback. Multiple provider claims are an error. The OMP extension obtains the id from `ctx.sessionManager.getSessionId()` and publishes it to child commands. These are claims, not authentication.
 
-Directions: Claude to Codex or OMP; Codex to Claude, Codex or OMP; OMP to Codex or OMP. Claude-to-Claude is refused in favor of Claude `SendMessage`. OMP-to-Claude remains refused on Windows because the Claude Windows transport is unsupported.
+Directions: Claude to Codex or OMP; Codex to Claude, Codex or OMP; OMP to Claude, Codex or OMP, on every supported platform including Windows. Claude-to-Claude is refused in favor of Claude `SendMessage`.
 
 ## 2. Message ids
 
@@ -98,6 +98,8 @@ A refusal queues the message normally and records `steer-skipped` with the reaso
 ### Handling, ACK and reply
 
 Delivery is not handling. `chm ack ID` and `chm reply ID` are refused for a message in `held` or any `NOT_WORK` state (`Daemon.admission_problem`). A successful ACK records `received`, retires the recipient's still-pending Codex queue copy of that exact item (`retire_native`, only by the stored client id and queue id) and sends a receipt to the original sender. A reply sends a correlated message with `reply_to` set, then acknowledges the original. A repeated ACK does not resend a receipt that already succeeded (`notify_receipt`). Native retirement outcomes are `retired`, `absent`, `already_consumed`, `unsupported` (Claude has no retraction), `not_applicable`, `race`, `identity_mismatch`, `unknown`, `unknown_identity`; the first five are final and the rest are retried by `chm retire --handled`.
+
+A Claude recipient answers natively with `SendMessage`, which carries no correlation id. The daemon strips Claude's `<cross-session-message ...>` wrapper from the stored body (the wrapper attributes are kept as a `native-wrapper` event; they are the sender's claims) and treats the message as a reply only when exactly one admitted (`submitted` or `released`) message from this actor to that Claude session has no reply yet. Then the new row gets `reply_to` and the original records `replied` with basis `inferred:only-unreplied-message`. With two or more candidates nothing is linked and the new row records `reply-unlinked` with the candidate ids.
 
 ## 5. Envelope and namespace
 

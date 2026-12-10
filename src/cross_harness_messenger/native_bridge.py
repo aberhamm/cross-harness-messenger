@@ -713,6 +713,27 @@ class Store:
                 db.execute("INSERT INTO events(id,at,kind,detail) VALUES (?,?,?,?)", (mid, time.time(), "replied" if reply else "received", json.dumps({"actor": who, "reply": reply})))
             return dict(row), first
 
+    def unreplied(self, sender, recipient, reply_id):
+        """Admitted messages `sender` sent `recipient` that no reply has linked yet.
+
+        A row already linked to `reply_id` is kept so a redelivered native
+        reply resolves to the same original and stays deduplicated.
+        """
+        with self.db() as db:
+            return [row[0] for row in db.execute(
+                "SELECT id FROM messages WHERE sender=? AND recipient=? AND kind='message' "
+                "AND status IN ('submitted','released') AND (replied IS NULL OR replied=?) ORDER BY created",
+                (sender, recipient, reply_id))]
+
+    def link_native_reply(self, original, reply, actor):
+        """Mark `original` replied by a native reply that carried no correlation id."""
+        with self.db() as db:
+            now = time.time()
+            if db.execute("UPDATE messages SET received=COALESCE(received,?),replied=? WHERE id=? AND replied IS NULL",
+                          (now, reply, original)).rowcount:
+                db.execute("INSERT INTO events(id,at,kind,detail) VALUES (?,?,?,?)",
+                           (original, now, "replied", json.dumps({"actor": actor, "reply": reply, "basis": "inferred:only-unreplied-message"})))
+
 
 def envelope_line(envelope):
     """Always one Sender line. Values are JSON-quoted so a claimed value cannot
@@ -860,13 +881,28 @@ class Daemon:
         # Persist native input before returning to the listener. A crash after
         # ingress leaves an inspectable attempt, never an invisible lost send.
         if frame.get("type") == "user":
+            from .transports.claude import unwrap_native
             source = self.source_actor(sender)
             # The provider's own registry record for the verified connecting
             # process is the owning boundary for ingress sender facts.
             envelope = sender_envelope(source, "verified-native-socket", env={}, registry=sender if source.startswith("claude:") else None)
-            mid, fresh = self.store.create(source, self.who, frame.get("message", {}).get("content"), message_id=frame.get("msg_id"), dispatcher=self.who,
+            content = frame.get("message", {}).get("content")
+            body, wrapper = unwrap_native(content) if isinstance(content, str) else (content, None)
+            # A native SendMessage carries no correlation id. Treat it as a reply
+            # only when exactly one admitted message to this sender is unanswered.
+            candidates = []
+            if not self.who.startswith("claude:") and not ns.is_receipt(body) and frame.get("msg_id"):
+                candidates = self.store.unreplied(self.who, source, str(uuid.UUID(frame["msg_id"])))
+            reply_to = candidates[0] if len(candidates) == 1 else None
+            mid, fresh = self.store.create(source, self.who, body, reply_to=reply_to, message_id=frame.get("msg_id"), dispatcher=self.who,
                                            initial_status="refused" if self.who.startswith("claude:") else "persisted", envelope=envelope)
-            if fresh and self.who.startswith("claude:") and not ns.is_receipt(str(frame.get("message", {}).get("content"))):
+            if fresh and wrapper:
+                self.store.note(mid, "native-wrapper", wrapper)
+            if reply_to:
+                self.store.link_native_reply(reply_to, mid, source)
+            elif fresh and len(candidates) > 1:
+                self.store.note(mid, "reply-unlinked", {"candidates": candidates, "reason": "more than one unanswered message to this sender"})
+            if fresh and self.who.startswith("claude:") and not ns.is_receipt(body):
                 # Native Claude-to-Claude policy is owned by Claude. Do not
                 # re-originate a bypass peer as a prompting bridge sender.
                 self.store.event(mid, "refused", {"reason": "send directly to the actual Claude native endpoint; this bridge does not relay native ingress into Claude"})

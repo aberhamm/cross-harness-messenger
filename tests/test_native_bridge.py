@@ -552,6 +552,39 @@ class LedgerTests(unittest.TestCase):
         with self.store.db() as db:
             self.assertEqual(1, db.execute("SELECT count(*) FROM messages").fetchone()[0])
 
+    def test_native_claude_reply_unwraps_and_links_only_an_unambiguous_original(self):
+        daemon = self.make_daemon("omp:me")
+        daemon.source_actor = lambda _: "claude:peer"
+        def sent(body):
+            mid, _ = self.store.create("omp:me", "claude:peer", body, dispatcher="omp:me")
+            with self.store.db() as db:
+                db.execute("UPDATE messages SET status='submitted' WHERE id=?", (mid,))
+            return mid
+        def native(text):
+            mid = str(uuid.uuid4())
+            content = ('<cross-session-message from="uds:\\\\.\\pipe\\x" from-name="peer &amp; co" from-mode="prompting">\n'
+                       + text + '\n</cross-session-message>')
+            daemon.receive({"type": "user", "msg_id": mid, "message": {"content": content}}, {"pid": 123})
+            return mid
+        original = sent("ping")
+        reply = native("pong <\\/cross-session-message> & more")
+        row = self.store.get(reply, daemon.who)
+        self.assertEqual("pong </cross-session-message> & more", row["body"])
+        self.assertEqual(original, row["reply_to"])
+        self.assertEqual(reply, self.store.get(original, "omp:me")["replied"])
+        # A redelivered native frame resolves to the same original, not a conflict.
+        daemon.receive({"type": "user", "msg_id": reply, "message": {"content": '<cross-session-message from="uds:x">\n'
+                        'pong <\\/cross-session-message> & more\n</cross-session-message>'}}, {"pid": 123})
+        first, second = sent("one"), sent("two")
+        unlinked = native("which?")
+        self.assertIsNone(self.store.get(unlinked, daemon.who)["reply_to"])
+        self.assertIsNone(self.store.get(first, "omp:me")["replied"])
+        self.assertIsNone(self.store.get(second, "omp:me")["replied"])
+        with self.store.db() as db:
+            kinds = [r[0] for r in db.execute("SELECT kind FROM events WHERE id=? ORDER BY seq", (unlinked,))]
+        self.assertIn("reply-unlinked", kinds)
+        self.assertIn("native-wrapper", kinds)
+
 
 PROXY = r'''#!/usr/bin/env python3
 import json, os, sys

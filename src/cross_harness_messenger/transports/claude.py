@@ -196,12 +196,31 @@ def _path_from_address(value):
 
 
 
+_CLOSING_WRAPPER = r'(?=[^A-Za-z0-9_<>-]*/[^A-Za-z0-9_<>-]*cross[-_]session[-_]message(?:[^A-Za-z0-9_-]|$))'
+_WRAPPER = re.compile(r'<cross-session-message((?:\s+[A-Za-z][\w-]*="[^"]*")*)\s*>\n(.*)\n</cross-session-message>', re.DOTALL)
+_ATTRIBUTE = re.compile(r'([A-Za-z][\w-]*)="([^"]*)"')
+
+
 def _escape_body(text):
     # The native wrapper is text, not XML: preserve literal ampersands and tags.
     # Escape ASCII closing wrapper delimiters with the native backslash marker;
     # the receiver treats every supplied character as peer content/authority.
-    return re.sub(r'<(?=[^A-Za-z0-9_<>-]*/[^A-Za-z0-9_<>-]*cross[-_]session[-_]message(?:[^A-Za-z0-9_-]|$))',
-                  lambda _: '<' + chr(92), text, flags=re.IGNORECASE)
+    return re.sub('<' + _CLOSING_WRAPPER, lambda _: '<' + chr(92), text, flags=re.IGNORECASE)
+
+
+def unwrap_native(content):
+    """Split Claude's `<cross-session-message ...>` wrapper from the peer's text.
+
+    Returns (body, attributes). Content that is not exactly one wrapper with a
+    nonempty body comes back unchanged with attributes None. Attributes are the
+    sender's own claims (from, from-name, from-mode, hop-chain), not verified facts.
+    """
+    match = _WRAPPER.fullmatch(content)
+    if not match or not match.group(2):
+        return content, None
+    attributes = {key: html.unescape(value) for key, value in _ATTRIBUTE.findall(match.group(1))}
+    body = re.sub('<' + re.escape(chr(92)) + _CLOSING_WRAPPER, '<', match.group(2), flags=re.IGNORECASE)
+    return body, attributes
 
 
 def parse_frame(value):
