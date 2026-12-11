@@ -350,6 +350,6 @@ PASS: crash, restart, retry: 1 delivery, 0 duplicates.
 
 ## License
 
-MIT. See [LICENSE](LICENSE).
+MIT. See [LICENSE](LICENSE). To contribute, see [CONTRIBUTING.md](CONTRIBUTING.md). Report security problems privately as described in [SECURITY.md](SECURITY.md).
 
 This project is not affiliated with or endorsed by Anthropic, OpenAI or the OMP authors.
