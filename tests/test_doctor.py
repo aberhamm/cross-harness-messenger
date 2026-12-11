@@ -203,7 +203,7 @@ class OutputTests(DoctorCase):
         self.settings("hold")
         proc = self.run_doctor()
         self.assertEqual(1, proc.returncode)
-        for name in ("python", "claude", "codex", "state_dir", "daemon", "omp_registry", "claude_inbound"):
+        for name in ("python", "claude", "codex", "state_dir", "daemon", "omp_registry", "omp_extension", "claude_inbound"):
             self.assertIn(f"{name}:", proc.stdout)
         self.assertIn("[fail] claude:", proc.stdout)
         self.assertIn("[warn] claude_inbound:", proc.stdout)
@@ -219,7 +219,8 @@ class OutputTests(DoctorCase):
 
     def test_json_report_shape(self):
         code, report = self.report()
-        self.assertEqual(["python", "claude", "codex", "state_dir", "daemon", "omp_registry", "claude_inbound"],
+        self.assertEqual(["python", "claude", "codex", "state_dir", "daemon", "omp_registry", "omp_extension",
+                          "claude_inbound"],
                          [c["id"] for c in report["checks"]])
         self.assertTrue(all(c["status"] in ("ok", "warn", "fail") and c["summary"] for c in report["checks"]))
 

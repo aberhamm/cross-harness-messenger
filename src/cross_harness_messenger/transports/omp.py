@@ -92,6 +92,19 @@ def endpoint_record(session_id: str, root: Optional[Path] = None) -> Dict[str, A
     return live[0]
 
 
+def live_records(root: Optional[Path] = None) -> list:
+    """Readable records whose PID still belongs to the process that wrote them."""
+    live = []
+    for path in record_paths(root):
+        try:
+            record = _read_private(path)
+        except (OSError, ValueError, json.JSONDecodeError):
+            continue
+        if record_is_live(record):
+            live.append(record)
+    return live
+
+
 def prune_records(root: Optional[Path] = None, dry_run: bool = False) -> list:
     """Remove records (and their secrets) whose process is gone or was replaced.
 

@@ -1,7 +1,8 @@
 """The `chm` console script.
 
-Verbs: enable, list, send, reply, ack, status, inbox, policy, retire, stop, mcp, doctor, sessions.
-`chm mcp` serves the native tools; `chm doctor` checks setup; `chm sessions` discovers sessions.
+Verbs: enable, list, send, reply, ack, status, inbox, policy, retire, stop, mcp, doctor, sessions, omp.
+`chm mcp` serves the native tools; `chm doctor` checks setup; `chm sessions` discovers sessions;
+`chm omp install` installs or updates the OMP extension.
 
 Global options come before the verb: --namespace, --cli, --fallback, --codex-bin,
 --root. The same settings read CHM_NAMESPACE, CHM_CLI, CHM_FALLBACK,
@@ -64,6 +65,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     if verb == "sessions":
         from . import sessions
         return sessions.main(args[index + 1:])
+    if verb == "omp":
+        from . import omp_extension
+        return omp_extension.main(args[index + 1:])
     return native_bridge.main(args)
 
 

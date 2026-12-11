@@ -1,6 +1,6 @@
 """`chm doctor`: checks of everything the bridge depends on.
 
-Read-only unless `--prune` is given. It never writes to Claude or Codex
+Read-only unless `--prune` is given. It never writes to Claude, Codex or OMP
 configuration, never starts or stops a daemon and never sends a message. Without
 `--prune` the one write is a throwaway probe file inside an already existing
 state directory, to prove the directory is writable. With `--prune` it also
@@ -243,6 +243,41 @@ def check_omp_registry(root: Path, prune: bool = False) -> Dict[str, Any]:
                   fix="run `chm doctor --prune` to remove them", dead=names)
 
 
+def check_omp_extension(root: Path) -> Dict[str, Any]:
+    """Compare the installed OMP extension, and the build each live session loaded, with the packaged copy."""
+    from . import omp_extension as ext
+    from .transports import omp
+    if not ext.omp_dir().is_dir():
+        return _check("omp_extension", "ok", "OMP not found; extension not needed")
+    packaged = ext.packaged_path()
+    if packaged is None:
+        return _check("omp_extension", "ok", "no packaged OMP extension (source layout?)")
+    installed = ext.installed_path()
+    try:
+        packaged_build = ext.build_id(packaged)
+        installed_build = ext.build_id(installed) if installed.is_file() else None
+        live = omp.live_records(root)
+    except OSError as exc:
+        return _check("omp_extension", "warn", f"could not compare OMP extension builds ({exc})")
+    if installed_build is None:
+        return _check("omp_extension", "warn", f"OMP extension is not installed at {installed}",
+                      fix="run `chm omp install`, then restart OMP sessions", path=str(installed),
+                      packaged_build=packaged_build)
+    stale = sorted(str(r.get("session_id") or f"pid {r.get('pid')}") for r in live
+                   if r.get("extension_build") != installed_build)
+    extra = {"path": str(installed), "installed_build": installed_build, "packaged_build": packaged_build,
+             "stale_sessions": stale}
+    if installed_build != packaged_build:
+        return _check("omp_extension", "warn", f"installed OMP extension is out of date (build {installed_build}, "
+                      f"packaged {packaged_build})",
+                      fix="run `chm omp install`, then restart OMP sessions (omp --resume <id>)", **extra)
+    if stale:
+        return _check("omp_extension", "warn", f"{len(stale)} running OMP session(s) loaded an older or unknown "
+                      f"extension build: {', '.join(stale)}",
+                      fix="restart these OMP sessions (omp --resume <id>)", **extra)
+    return _check("omp_extension", "ok", f"OMP extension is current (build {installed_build})", **extra)
+
+
 def run_checks(timeout: float = DEFAULT_TIMEOUT, root: Optional[Path] = None, prune: bool = False) -> Dict[str, Any]:
     state_root = root or ns.current().state_root()
     checks = [
@@ -252,6 +287,7 @@ def run_checks(timeout: float = DEFAULT_TIMEOUT, root: Optional[Path] = None, pr
         check_state_dir(state_root),
         check_daemon(state_root),
         check_omp_registry(state_root, prune),
+        check_omp_extension(state_root),
         check_inbound(),
     ]
     if IS_WINDOWS:

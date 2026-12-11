@@ -45,6 +45,9 @@ path = "src/cross_harness_messenger/__init__.py"
 [tool.hatch.build.targets.wheel]
 packages = ["src/cross_harness_messenger"]
 
+[tool.hatch.build.targets.wheel.force-include]
+"extensions/omp/chm.ts" = "cross_harness_messenger/extensions/omp/chm.ts"
+
 [tool.ruff]
 target-version = "py39"
 line-length = 120

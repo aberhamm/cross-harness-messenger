@@ -35,7 +35,7 @@ Read as `CHM_<NAME>` (`namespace.py`, `env_get`). In the `cctrl` namespace only,
 | `CHM_DOCTOR_TIMEOUT` | seconds for each `doctor` version probe (`--timeout`) | 5 |
 | `CHM_CLAUDE_BIN` | Claude executable for `doctor` | `claude` on PATH |
 | `CHM_CLAUDE_MANAGED_SETTINGS` | path of Claude's managed settings file for `doctor` | the platform path |
-| `CHM_OMP_DIR` | OMP root used by `chm sessions` | `~/.omp` |
+| `CHM_OMP_DIR` | OMP root used by `chm sessions`, `chm omp install` and the doctor `omp_extension` check; the extension goes to `<CHM_OMP_DIR>/agent/extensions/chm.ts` | `~/.omp` |
 | `CHM_OMP_BIN` | OMP executable used by `chm sessions` (`--omp-bin`) | `omp` |
 | `CHM_CCTRL_BIN` | the `cctrl` command used by the `cctrl` fallback router | `cctrl` on PATH |
 
@@ -43,7 +43,7 @@ Provider variables chm reads and does not rename: `CLAUDE_CODE_SESSION_ID`, `COD
 
 ## Commands
 
-Global options go before the verb: `--namespace`, `--cli`, `--fallback`, `--codex-bin`, `--root`. `chm doctor`, `chm sessions` and `chm retire` print text unless you pass `--json`; `chm mcp` is a stdio server; the other verbs print one JSON object on stdout. An error prints `{"ok": false, "error": {"code", "message"}}` and exits 1. `chm doctor` also exits 1 when a check fails.
+Global options go before the verb: `--namespace`, `--cli`, `--fallback`, `--codex-bin`, `--root`. `chm doctor`, `chm sessions`, `chm omp` and `chm retire` print text unless you pass `--json`; `chm mcp` is a stdio server; the other verbs print one JSON object on stdout. An error prints `{"ok": false, "error": {"code", "message"}}` and exits 1. `chm doctor` also exits 1 when a check fails.
 
 | Command | Does |
 |---|---|
@@ -60,6 +60,7 @@ Global options go before the verb: `--namespace`, `--cli`, `--fallback`, `--code
 | `chm stop` | stop this session's daemon |
 | `chm mcp` | serve the seven tools over stdio (below) |
 | `chm doctor [--json] [--timeout S] [--prune]` | check the setup; `--prune` removes dead OMP records |
+| `chm omp install [--check] [--json]` | copy the OMP extension shipped in the package to `<CHM_OMP_DIR>/agent/extensions/chm.ts`. Reports `installed`, `updated` or `unchanged`; running it again changes nothing. `--check` writes nothing and exits 1 when the extension is `missing` or `outdated`. Exits 1 when the package has no extension (`unavailable`). Running OMP sessions keep the copy they loaded until they restart |
 
 ## doctor
 
@@ -72,6 +73,7 @@ Global options go before the verb: `--namespace`, `--cli`, `--fallback`, `--code
 | `state_dir` | exists but is not a writable directory, or cannot be created |
 | `daemon` | never fails; reports whether a daemon runs and whether its protocol is outdated |
 | `omp_registry` | never fails. Warns about records in `<root>/omp/sessions/` whose process exited or whose PID was reused (`--prune` deletes them, their secrets, and failure logs or partial `.tmp` writes from exited processes), and about running OMP sessions whose extension logged an endpoint failure in `<pid>.error.log` |
+| `omp_extension` | never fails and never writes to the OMP directory. Ok when OMP is not installed. Warns when the extension is not installed or differs from the packaged copy (fix: `chm omp install`), and lists live OMP sessions whose record has an older or missing `extension_build` (fix: restart them with `omp --resume <id>`). Builds are the first 16 hex characters of the sha256 of `chm.ts` with CRLF normalized to LF; the extension computes its own at load |
 | `claude_inbound` | Claude's `crossSessionInbound` is `refuse`. `hold` is a warning (messages wait for an approval prompt and are dropped after 5 minutes); `accept` or unset is ok. Managed settings win over user settings |
 
 ## Steering: policy

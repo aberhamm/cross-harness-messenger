@@ -1538,8 +1538,9 @@ def main(argv=None):
     parser.add_argument("--fallback", help="optional fallback router: module:Class, cctrl, or a chm.fallback entry point (default none, or CHM_FALLBACK)")
     parser.add_argument("--codex-bin", help="Codex executable (default: CHM_CODEX_BIN, else discovery)")
     parser.add_argument("--root", help="state directory (default: CHM_STATE_DIR, else $XDG_STATE_HOME/chm, else %%LOCALAPPDATA%%\\chm on Windows or ~/.local/state/chm)")
-    sub = parser.add_subparsers(dest="command", required=True, metavar="{enable,list,inbox,stop,policy,retire,send,reply,ack,status,mcp,doctor,sessions}")
+    sub = parser.add_subparsers(dest="command", required=True, metavar="{enable,list,inbox,stop,policy,retire,send,reply,ack,status,mcp,doctor,sessions,omp}")
     sub.add_parser("sessions", help="discover local sessions (handled by `chm`; see `chm sessions --help`)")
+    sub.add_parser("omp", help="install or update the OMP extension (handled by `chm`; see `chm omp install --help`)")
     sub.add_parser("mcp", help="serve the seven native tools over stdio (handled by `chm`; see `chm mcp --help`)")
     sub.add_parser("doctor", help="check the setup: Python, claude, codex, state directory, daemon (see `chm doctor --help`)")
     for name in ("enable", "list", "inbox", "stop"):

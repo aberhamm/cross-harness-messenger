@@ -33,3 +33,5 @@ This scans tracked files and git history for private paths, hostnames, tokens an
 ## OMP extension
 
 `extensions/omp/chm.ts` must stay in step with the Python OMP transport (`src/cross_harness_messenger/transports/omp.py`). Change both together.
+
+The extension ships in the wheel (`force-include` in `pyproject.toml` puts it at `cross_harness_messenger/extensions/omp/chm.ts`), and `chm omp install` copies it into OMP. Editable installs and source checkouts resolve it from `extensions/omp/` instead. Its build id is a hash of the file itself, so any edit changes it and `chm doctor` flags sessions still running the old copy. Bump `VERSION` in the extension only when the record format changes.

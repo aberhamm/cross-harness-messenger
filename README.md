@@ -33,7 +33,12 @@ The author has run this path by hand on Windows between an OMP session and a Cla
    chm doctor
    ```
 
-2. Get `extensions/omp/chm.ts` (it is not in the pip package; clone the repo or download the raw file, see [OMP](#omp)), install it and restart your OMP sessions.
+2. Install the OMP extension, then restart your OMP sessions (see [OMP](#omp)):
+
+   ```powershell
+   chm omp install
+   ```
+
 3. List the sessions you can reach:
 
    ```powershell
@@ -60,9 +65,9 @@ Requires Python 3.9 or newer and `git` on your PATH (the install commands fetch 
 | macOS, Linux | `pipx install git+https://github.com/aberhamm/cross-harness-messenger` |
 | Windows (native Python) | `pip install git+https://github.com/aberhamm/cross-harness-messenger` |
 
-The repository is public on GitHub but the package is not on PyPI yet, so `pipx install cross-harness-messenger` does not work. The installed package contains only the CLI: the OMP extension (`extensions/omp/chm.ts`) and `demo/` are not included, so clone the repository to get them.
+The repository is public on GitHub but the package is not on PyPI yet, so `pipx install cross-harness-messenger` does not work. The installed package contains the CLI and the OMP extension (`chm omp install` puts the extension in place). `demo/` is not included, so clone the repository to run it.
 
-After installing, run `chm doctor`. It checks Python, the `claude` and `codex` binaries, the state directory, the bridge daemon, the OMP extension registry and Claude's inbound setting, and prints a fix for each problem it finds.
+After installing, run `chm doctor`. It checks Python, the `claude` and `codex` binaries, the state directory, the bridge daemon, the OMP extension registry, whether the installed OMP extension is current, and Claude's inbound setting, and prints a fix for each problem it finds.
 
 ### Windows notes
 
@@ -78,19 +83,15 @@ After installing, run `chm doctor`. It checks Python, the `claude` and `codex` b
 
 OMP sessions receive messages through a small extension that opens an authenticated named pipe (Windows) or Unix socket for each top-level session.
 
-The extension file is not part of the pip package. Get it by cloning the repository, or download the raw file (`https://raw.githubusercontent.com/aberhamm/cross-harness-messenger/main/extensions/omp/chm.ts`). Use a copy that matches your installed CLI version. The commands below assume you are in a clone.
+The extension ships inside the package. Install it, or update it after upgrading chm:
 
 ```sh
-mkdir -p ~/.omp/agent/extensions
-cp extensions/omp/chm.ts ~/.omp/agent/extensions/chm.ts
+chm omp install
 ```
 
-```powershell
-New-Item -ItemType Directory -Force ~/.omp/agent/extensions
-Copy-Item extensions/omp/chm.ts ~/.omp/agent/extensions/chm.ts
-```
+It copies the packaged `chm.ts` to `~/.omp/agent/extensions/chm.ts` (or `<CHM_OMP_DIR>/agent/extensions/chm.ts`) and prints `installed`, `updated` or `unchanged`. Running it again changes nothing. `chm omp install --check` reports without writing and exits 1 when the extension is missing or out of date.
 
-Then restart OMP. **Already-running sessions do not load a newly installed or updated extension**; resume each one with `omp --resume <session id>`. For a one-off test, use `omp -e extensions/omp/chm.ts`.
+Then restart OMP. **Already-running sessions do not load a newly installed or updated extension**; resume each one with `omp --resume <session id>`. `chm doctor` lists running sessions that loaded an older build. For a one-off test from a clone, use `omp -e extensions/omp/chm.ts`.
 
 When a message arrives:
 
@@ -98,8 +99,6 @@ When a message arrives:
 |---|---|---|
 | Idle | The message starts a new turn | `submitted` |
 | Busy | The message is queued as a follow-up and waits until the current turn ends; it never interrupts or steers | `queued` |
-
-Re-copy `chm.ts` from the matching version of the repository after updating chm so the extension matches the CLI.
 
 ### Claude Code
 
@@ -166,8 +165,9 @@ Your own identity is detected from the session's environment. You never pass you
 | Messages that need attention | `chm inbox` (`--view stranded` or `--view history` for more) |
 | Find sessions | `chm sessions` |
 | Check the setup | `chm doctor` |
+| Install or update the OMP extension | `chm omp install` |
 
-Single-quote message bodies in a shell so `$` and `"` survive. Most verbs print JSON by default and `--json` is accepted; `chm doctor`, `chm sessions` and `chm retire` print text unless you pass `--json`. `chm mcp` is a stdio server and has no `--json`. The full command reference is in [docs/operating.md](docs/operating.md#commands).
+Single-quote message bodies in a shell so `$` and `"` survive. Most verbs print JSON by default and `--json` is accepted; `chm doctor`, `chm sessions`, `chm omp` and `chm retire` print text unless you pass `--json`. `chm mcp` is a stdio server and has no `--json`. The full command reference is in [docs/operating.md](docs/operating.md#commands).
 
 ### Message statuses at a glance
 
@@ -214,8 +214,10 @@ Claude discovery merges `claude agents --json --all` with its PID registry and v
 
 | Symptom | Likely cause | Fix |
 |---|---|---|
-| An OMP session shows status `unknown` | The session is open but has no live chm endpoint: it started before the extension was installed, or the extension failed to open its endpoint | Run `chm doctor`. If the extension recorded a startup error, the `omp_registry` check prints `running OMP session(s) could not open a chm endpoint` with the PID and reason. The current extension retries on the session's next turn; an older copy never retries, so update `chm.ts` and resume the session with `omp --resume <session id>` |
-| A send fails with `OMP extension endpoint is unavailable; nothing submitted` | No extension record exists for that session id. Short id prefixes are not resolved | Use the full id from `chm sessions`; install the extension and restart the session |
+| An OMP session shows status `unknown` | The session is open but has no live chm endpoint: it started before the extension was installed, or the extension failed to open its endpoint | Run `chm doctor`. If the extension recorded a startup error, the `omp_registry` check prints `running OMP session(s) could not open a chm endpoint` with the PID and reason. The current extension retries on the session's next turn; an older copy never retries, so run `chm omp install` and resume the session with `omp --resume <session id>` |
+| `chm doctor` warns `OMP extension is not installed` or `installed OMP extension is out of date` | The extension was never installed, or chm was upgraded since | Run `chm omp install`, then restart your OMP sessions |
+| `chm doctor` warns `running OMP session(s) loaded an older or unknown extension build` | Those sessions started before the current extension was installed | Restart each listed session with `omp --resume <session id>` |
+| A send fails with `OMP extension endpoint is unavailable; nothing submitted` | No extension record exists for that session id. Short id prefixes are not resolved | Use the full id from `chm sessions`; run `chm omp install` and restart the session |
 | A send fails with `OMP extension endpoint is stale; nothing submitted` | Every record for that session belongs to a process that has exited (or whose PID was reused) | Resume the session so it registers again |
 | A send fails with `OMP extension endpoint is ambiguous; nothing submitted` | Two live processes claim the same session | Close the duplicate session. Dead leftover records never cause this |
 | `chm doctor` warns `OMP extension file(s) belong to processes that have exited` | Exited sessions leave their records, secrets, error logs and partial writes in `<state>/omp/sessions/` | `chm doctor --prune` deletes them. It uses the same process identity test as delivery, so a reused PID still counts as exited, and it never deletes anything outside the registry |
@@ -331,7 +333,7 @@ PASS: crash, restart, retry: 1 delivery, 0 duplicates.
 ## Limitations
 
 - Local machine only.
-- OMP requires the chm extension (`extensions/omp/chm.ts`, from a clone or the raw file; not in the pip package), verified against OMP 19.0.0. Existing sessions pick it up only after restart.
+- OMP requires the chm extension (shipped in the package; install it with `chm omp install`), verified against OMP 19.0.0. Existing sessions pick it up only after restart.
 - **Linux:** process identity uses procps `ps`; Linux transport has CI coverage but limited live verification.
 - **Windows:** Claude's authenticated named-pipe protocol is verified against Claude Code 2.1.336 only; upgrades require re-verification. No ordinary accepted message emits a positive `delivered` receipt.
 - The Claude transport relies on an undocumented, version-pinned socket/named-pipe protocol. See `chm doctor` and [docs/findings/](docs/findings/).

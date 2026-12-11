@@ -1,10 +1,24 @@
 import type { ExtensionAPI, ExtensionContext } from "@oh-my-pi/pi-coding-agent";
 import { chmod, mkdir, rename, unlink } from "node:fs/promises";
-import { randomBytes } from "node:crypto";
+import { readFileSync } from "node:fs";
+import { createHash, randomBytes } from "node:crypto";
 import { join } from "node:path";
 import { homedir } from "node:os";
+import { fileURLToPath } from "node:url";
 
 const VERSION = 1;
+// Same rule as `build_id` in omp_extension.py: sha256 of this file with CRLF
+// normalized to LF, first 16 hex characters. latin1 round-trips bytes exactly.
+function ownBuild(): string | undefined {
+	try {
+		const path = import.meta.path ?? fileURLToPath(import.meta.url);
+		const source = Buffer.from(readFileSync(path).toString("latin1").replace(/\r\n/g, "\n"), "latin1");
+		return createHash("sha256").update(source).digest("hex").slice(0, 16);
+	} catch {
+		return undefined;
+	}
+}
+const BUILD = ownBuild();
 const MAX_PACKET = 1024 * 1024;
 interface LocalListener {
 	stop(closeActiveConnections?: boolean): void;
@@ -77,6 +91,7 @@ async function writeRecordNow(pi: ExtensionAPI, ctx: ExtensionContext): Promise<
 		busy,
 		endpoint: endpointName,
 		secret_file: secretPath,
+		extension_build: BUILD,
 	});
 }
 
