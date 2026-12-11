@@ -337,5 +337,17 @@ class SessionsCliTests(unittest.TestCase):
         self.assertEqual(document, json.loads(output.call_args.args[0]))
 
 
+class TextOutputTests(unittest.TestCase):
+    def test_unencodable_title_is_replaced_not_fatal(self):
+        # A Windows console or pipe often uses cp1252, which has no emoji.
+        import io
+        raw = io.BytesIO()
+        stream = io.TextIOWrapper(raw, encoding="cp1252", newline="\n")
+        with mock.patch.object(sys, "stdout", stream):
+            sessions._print_text("title \U0001f419 ok")
+        stream.flush()
+        self.assertEqual(b"title ? ok\n", raw.getvalue())
+
+
 if __name__ == "__main__":
     unittest.main()

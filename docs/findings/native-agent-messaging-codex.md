@@ -1,7 +1,7 @@
 > **Provenance.** Imported from `docs/findings/native-agent-messaging-codex.md` in https://github.com/aberhamm/cctrl at commit 39e5fe5 (MIT),
 > where it was written as investigation notes for cctrl's bridge. Edited for this repository: cctrl-specific sections,
-> internal paths, private machine names and local thread ids were removed. The provider findings are unchanged and are
-> pinned to Claude Code 2.1.325 and Codex 0.167.0. Re-verify them before relying on them for a newer build.
+> internal paths, private machine names and local thread ids were removed. The notes have since been updated in this repository
+> (verification notes, Windows, OMP). They are pinned to Claude Code 2.1.325 and Codex 0.167.0. Re-verify them before relying on them for a newer build.
 
 # Codex messaging wire reference
 

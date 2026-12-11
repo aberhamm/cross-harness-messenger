@@ -7,3 +7,13 @@ build/
 *.egg-info/
 .venv/
 .hygiene-private
+.env
+.env.*
+*.log
+*.secret.json
+*.key
+.vscode/
+.idea/
+.DS_Store
+.pytest_cache/
+.mypy_cache/

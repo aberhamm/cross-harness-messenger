@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Local native Claude/Codex bridge. SQLite owns correlation and receipts.
+"""Local native bridge between Claude Code, Codex and OMP sessions. SQLite owns correlation and receipts.
 
 Each actor has a real daemon process and native Claude callback endpoint. CLI
 clients never send on that socket themselves. No history writers are acquired.
@@ -793,7 +793,7 @@ def steer_report(row):
         if status == "failed":
             return f"not steered and NOT queued: send failed{why}"
         return (f"not steered ({outcome}); queue add ambiguous, a queued copy may exist: "
-                f"check bridge status {row.get('id')} --reconcile, do not resend blindly{why}")
+                f"check chm status {row.get('id')} --reconcile, do not resend blindly{why}")
     if status == "ambiguous" or outcome == "ambiguous":
         return (f"unknown whether the steer landed{why}. It was not queued and is never replayed; "
                 "it cannot be reconciled, so ask the recipient or resend with a note saying it may be a duplicate")
@@ -1147,7 +1147,7 @@ class Daemon:
             queued = self.store.queued_identity(mid)
             if not queued:
                 outcome = {"outcome": "unknown_identity",
-                           "reason": "no persisted queue identity; run bridge status --reconcile, then ACK again"}
+                           "reason": "no persisted queue identity; run chm status ID --reconcile, then ACK again"}
             else:
                 outcome = self.retire_queue(original["recipient"].split(":", 1)[1], mid, queued)
         self.store.note(mid, "native-retire", outcome)
@@ -1537,8 +1537,9 @@ def main(argv=None):
     parser.add_argument("--cli", help="command shown in hints (default: the namespace name, or CHM_CLI)")
     parser.add_argument("--fallback", help="optional fallback router: module:Class, cctrl, or a chm.fallback entry point (default none, or CHM_FALLBACK)")
     parser.add_argument("--codex-bin", help="Codex executable (default: CHM_CODEX_BIN, else discovery)")
-    parser.add_argument("--root", help="state directory (default: CHM_STATE_DIR, else $XDG_STATE_HOME/chm)")
-    sub = parser.add_subparsers(dest="command", required=True, metavar="{enable,list,inbox,stop,policy,retire,send,reply,ack,status,mcp,doctor}")
+    parser.add_argument("--root", help="state directory (default: CHM_STATE_DIR, else $XDG_STATE_HOME/chm, else %%LOCALAPPDATA%%\\chm on Windows or ~/.local/state/chm)")
+    sub = parser.add_subparsers(dest="command", required=True, metavar="{enable,list,inbox,stop,policy,retire,send,reply,ack,status,mcp,doctor,sessions}")
+    sub.add_parser("sessions", help="discover local sessions (handled by `chm`; see `chm sessions --help`)")
     sub.add_parser("mcp", help="serve the seven native tools over stdio (handled by `chm`; see `chm mcp --help`)")
     sub.add_parser("doctor", help="check the setup: Python, claude, codex, state directory, daemon (see `chm doctor --help`)")
     for name in ("enable", "list", "inbox", "stop"):
@@ -1576,7 +1577,7 @@ def main(argv=None):
             item.add_argument("body", nargs="+")
             item.add_argument("--steer", action="store_true",
                               help="Codex app-thread recipients only: add the message to the recipient's running turn instead of queueing it. "
-                                   "Needs the recipient's opt-in (`bridge policy --steer allow`); otherwise, or if the recipient is idle, the message is queued and the result says why. "
+                                   "Needs the recipient's opt-in (`chm policy --steer allow`); otherwise, or if the recipient is idle, the message is queued and the result says why. "
                                    "For correcting or stopping work in flight, not status or acks. " + STEER_NOTE + ". Cannot combine with --urgent")
         if name == "send":
             item.add_argument("--urgent", action="store_true",
@@ -1649,8 +1650,8 @@ def main(argv=None):
                     if result.get("daemon_outdated"):
                         lines.append(f"  daemon outdated: a live run will be refused; see {MIGRATION_DOC}")
                     lines += [f"  would retire: {m}" for m in result.get("ids", [])]
-                    lines += [f"  skipped (no queue identity; run bridge status ID --reconcile): {m}" for m in result["skipped_ids"]]
-                    lines += [f"  error (retry with bridge retire --handled or bridge ack ID): {m}" for m in result["error_ids"]]
+                    lines += [f"  skipped (no queue identity; run chm status ID --reconcile): {m}" for m in result["skipped_ids"]]
+                    lines += [f"  error (retry with chm retire --handled or chm ack ID): {m}" for m in result["error_ids"]]
                     print("\n".join(lines))
                     return RETIRE_PARTIAL_EXIT if result["error_ids"] else 0
             elif args.command == "inbox":
@@ -1742,7 +1743,7 @@ def main(argv=None):
                             result = {**result, "held_for_approval": result.get("status") == "held",
                                       "note": "Sent through the native bridge, into the Claude's chat like a native message. "
                                               + ("It is held for the recipient's approval check." if result.get("status") == "held"
-                                                 else "The recipient's approval check may still hold it; see bridge status for the outcome.")}
+                                                 else "The recipient's approval check may still hold it; see chm status for the outcome.")}
                     if steer:
                         report = steer_report(result)
                         if report:

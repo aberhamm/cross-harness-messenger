@@ -69,7 +69,7 @@ _TOOL_SPECS = [
     ("enable", "Enable this actual Claude/Codex session's persistent native bridge endpoint. "
                "Never borrow another session ID.", {}, []),
     ("list", "Discover local native Claude sessions and bridge endpoints. "
-             "Address targets as claude:SESSION_ID or codex:THREAD_ID.", {}, []),
+             "Address targets as claude:SESSION_ID, codex:THREAD_ID or omp:SESSION_ID.", {}, []),
     ("send", _SEND_TEXT,
      {"to": {"type": "string"}, "body": {"type": "string"}, "id": {"type": "string"},
       "name": {"type": "string"}, "harness": {"type": "string"},

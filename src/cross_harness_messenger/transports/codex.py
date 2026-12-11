@@ -4,8 +4,10 @@ Queue acceptance is not execution, handling, or a reply. This adapter never
 resumes a thread, acquires its history writer, or retries a mutation.
 
 steer() adds text to a running turn of a thread that the shared app server has
-loaded (Codex desktop-app threads). It never calls turn/start, turn/interrupt,
-thread/resume or any queue method. Evidence: steer-p0.md and steer-p0b.md.
+loaded (Codex desktop-app threads) with turn/steer. It never calls turn/start,
+turn/interrupt, thread/resume or thread/queue/add. enqueue(), also in this
+module, is the separate path that calls thread/queue/add. Evidence: the "Steer
+probes" section of docs/findings/native-agent-messaging-evidence.md.
 """
 from __future__ import annotations
 

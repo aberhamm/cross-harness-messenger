@@ -1,7 +1,7 @@
 > **Provenance.** Imported from `docs/findings/native-agent-messaging-protocols.md` in https://github.com/aberhamm/cctrl at commit 39e5fe5 (MIT),
 > where it was written as investigation notes for cctrl's bridge. Edited for this repository: cctrl-specific sections,
-> internal paths, private machine names and local thread ids were removed. The provider findings are unchanged and are
-> pinned to Claude Code 2.1.325 and Codex 0.167.0. Re-verify them before relying on them for a newer build.
+> internal paths, private machine names and local thread ids were removed. The notes have since been updated in this repository
+> (verification notes, Windows, OMP). They are pinned to Claude Code 2.1.325 and Codex 0.167.0. Re-verify them before relying on them for a newer build.
 
 # Claude Code and Codex messaging protocols
 
@@ -36,6 +36,7 @@ runtime or compatibility claim.
 | Which provider surface can reach another session? | [Protocol map](#protocol-map) | Compare scope and transport |
 | How would a Claude native adapter send and receive? | [Claude protocol](native-agent-messaging-claude.md) | Discovery, framing, authority, and reverse receipts |
 | How would a Codex adapter address a thread? | [Codex protocols](native-agent-messaging-codex.md) | Internal collaboration versus external input and desktop tools |
+| How does an OMP session receive a message? | [OMP reference](native-agent-messaging-omp.md) | Extension lifecycle, identity, delivery, registry and security |
 | How was a claim established or how can I refresh it? | [Verification scope](native-agent-messaging-evidence.md#evidence-and-verification-scope), [refresh procedure](native-agent-messaging-evidence.md#refreshing-the-findings), [sources](native-agent-messaging-evidence.md#source-and-evidence-references) | Version identities, limits, source offsets, and Evidence IDs |
 
 ## Protocol map
@@ -47,6 +48,7 @@ runtime or compatibility claim.
 | Codex collaboration | Rust calls, operation queues, and an in-memory mailbox; runtime registry IDs/agent paths | Root agent and its subagents, not an external process mailbox |
 | Codex App Server | JSON-RPC-style requests over supported stdio/Unix/WebSocket transports; thread IDs | External thread/turn input through the owning server |
 | Codex desktop app tools | Length-prefixed JSON-RPC 2.0 over a local pipe; dynamic host tool calls | Desktop cross-chat tools, separate from App Server |
+| OMP extension | Extension-published local endpoint (named pipe on Windows, Unix socket elsewhere), secret required on every request; `pi.sendUserMessage` | Local delivery into one OMP session; see [OMP reference](native-agent-messaging-omp.md) |
 
 ## Delivery facts that shape the bridge
 
@@ -69,7 +71,8 @@ smoke did not establish a complete round trip. A later live test did establish
 both model-driven directions, correlated replies, and explicit ACK receipts in
 the tested macOS configuration.
 
-The bridge supports Claude→Codex, Codex→Claude and Codex→Codex. Claude→Claude
+The bridge supports sends among Claude, Codex and OMP sessions (actors `claude:`, `codex:` and `omp:`). OMP sessions receive through the chm extension, which
+injects the message with `sendUserMessage`; see the [OMP reference](native-agent-messaging-omp.md). Claude→Claude
 uses actual native tools to preserve provider admission context; bridge sends
 reject it before submission, and Claude actor proxies refuse raw native ingress.
 Codex→Claude messages declare conservative prompting provenance, so a bypass

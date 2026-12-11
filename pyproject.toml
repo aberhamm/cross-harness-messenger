@@ -5,11 +5,33 @@ build-backend = "hatchling.build"
 [project]
 name = "cross-harness-messenger"
 dynamic = ["version"]
-description = "Local messaging between Claude Code and Codex sessions: at most once per id, never silently lost, ambiguous outcomes reconciled."
+description = "Local messaging between Claude Code, Codex and OMP sessions: at most once per id, recorded before delivery, ambiguous outcomes reconciled."
 readme = "README.md"
 license = { text = "MIT" }
+authors = [{ name = "Matthew Aberham" }]
+keywords = ["claude-code", "codex", "omp", "agents", "messaging", "cli", "sqlite"]
+classifiers = [
+    "Development Status :: 3 - Alpha",
+    "Environment :: Console",
+    "License :: OSI Approved :: MIT License",
+    "Operating System :: MacOS",
+    "Operating System :: Microsoft :: Windows",
+    "Operating System :: POSIX :: Linux",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.9",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Topic :: Software Development",
+]
 requires-python = ">=3.9"
 dependencies = []
+
+[project.urls]
+Homepage = "https://github.com/aberhamm/cross-harness-messenger"
+Source = "https://github.com/aberhamm/cross-harness-messenger"
+Issues = "https://github.com/aberhamm/cross-harness-messenger/issues"
 
 [project.optional-dependencies]
 dev = ["ruff"]

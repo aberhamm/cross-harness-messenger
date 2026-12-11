@@ -2,6 +2,15 @@
 # Public-hygiene scan: tracked files and full git history (patches and messages).
 # Exit 1 on any match. Deliberate matches go in scripts/hygiene.allow (one ERE per line,
 # matched against the "path:line:text" output of grep).
+#
+# Usage: bash scripts/hygiene.sh
+#   CHM_HYGIENE_PRIVATE    path to an untracked file of extra patterns (default: .hygiene-private
+#                          in the repo root, which is gitignored). One "name|ERE" per line;
+#                          blank lines and lines starting with # are ignored.
+#   HYGIENE_AUTHOR_EMAIL   an extra email tolerated in commit metadata (the emails of the
+#                          history's own authors and `git config user.email` are tolerated already).
+#   scripts/hygiene.allow  optional allow-list: extended regular expressions, one per line, matched
+#                          against "path:line:text". No comments or blank lines: every line is a pattern.
 set -u
 cd "$(dirname "$0")/.."
 ALLOW="scripts/hygiene.allow"
@@ -19,6 +28,7 @@ PATTERNS=(
   'token|ghp_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|sk-[A-Za-z0-9]{20,}|xox[baprs]-[A-Za-z0-9-]{10,}|AKIA[0-9A-Z]{16}'
   'email|[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}'
 )
+GENERIC_COUNT=${#PATTERNS[@]}
 
 PRIVATE="${CHM_HYGIENE_PRIVATE:-.hygiene-private}"
 if [ -f "$PRIVATE" ]; then
@@ -26,7 +36,7 @@ if [ -f "$PRIVATE" ]; then
     case "$line" in ''|'#'*) continue ;; esac
     PATTERNS+=("$line")
   done < "$PRIVATE"
-  echo "hygiene: generic patterns plus $(( ${#PATTERNS[@]} - 7 )) private pattern(s) from $PRIVATE"
+  echo "hygiene: generic patterns plus $(( ${#PATTERNS[@]} - GENERIC_COUNT )) private pattern(s) from $PRIVATE"
 else
   echo "hygiene: only the generic patterns ran (no private file at $PRIVATE)"
 fi

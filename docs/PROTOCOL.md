@@ -1,6 +1,6 @@
 # Protocol
 
-How chm moves, records and reconciles a message. Everything here is read from the code; module paths are under `src/cross_harness_messenger/`. The provider wire formats it depends on are in [findings/](findings/).
+How chm moves, records and reconciles a message. Everything here is read from the code; module paths are under `src/cross_harness_messenger/`. The provider wire formats it depends on are in [findings/](findings/). `cctrl` is the predecessor project (see [PROVENANCE.md](../PROVENANCE.md)).
 
 Claude and Codex wire formats are version-pinned; OMP uses the documented OMP 19.x extension API.
 
@@ -10,7 +10,7 @@ An actor is `claude:SESSION_ID`, `codex:THREAD_ID`, or `omp:SESSION_ID` (`native
 
 A caller's actor comes from `CLAUDE_CODE_SESSION_ID`, `CODEX_THREAD_ID`/`CODEX_SESSION_ID`, or `CHM_OMP_SESSION_ID`; Claude ancestor registry lookup is the fallback. Multiple provider claims are an error. The OMP extension obtains the id from `ctx.sessionManager.getSessionId()` and publishes it to child commands. These are claims, not authentication.
 
-Directions: Claude to Codex or OMP; Codex to Claude, Codex or OMP; OMP to Claude, Codex or OMP, on every supported platform including Windows. Claude-to-Claude is refused in favor of Claude `SendMessage`.
+Directions: Claude to Codex or OMP; Codex to Claude, Codex or OMP; OMP to Claude, Codex or OMP. Claude-to-Claude is refused in favor of Claude `SendMessage`. Directions without Codex work on Windows, macOS and Linux; the Codex transport is POSIX-only (`_platform.py`), so on Windows only Claude and OMP actors can send or receive.
 
 ## 2. Message ids
 
@@ -22,7 +22,7 @@ Directions: Claude to Codex or OMP; Codex to Claude, Codex or OMP; OMP to Claude
 
 ## 3. The ledger
 
-One SQLite file, `ledger.sqlite3`, in the state directory (mode 0600, directory 0700, symlinks refused; `native_bridge.py`, `private_dir`, `Store.__init__`). Tables:
+One SQLite file, `ledger.sqlite3`, in the state directory (on POSIX: mode 0600, directory 0700, symlinks refused; `native_bridge.py`, `private_dir`, `Store.__init__`). Tables:
 
 | Table | Holds |
 |---|---|
@@ -43,8 +43,8 @@ New columns are added in place at open (`dispatcher`, `kind`, `envelope`, `deliv
 |---|---|---|
 | `persisted` | row written, nothing attempted | `Store.create` |
 | `submitting` | the daemon claimed it and is delivering; no outcome yet | `Store.claim` |
-| `submitted` | written to Claude's socket; handling unconfirmed | Claude transport result |
-| `queued` | accepted into the Codex queue (`thread/queue/add`) | Codex transport result, or `status --reconcile` |
+| `submitted` | written to Claude's socket, or accepted by an idle OMP session as a new turn; handling unconfirmed | Claude or OMP transport result |
+| `queued` | accepted into the Codex queue (`thread/queue/add`), or into a busy OMP session's follow-up queue | Codex or OMP transport result, or `status --reconcile` |
 | `steered` | accepted into the recipient's running turn (`turn/steer`) | `Daemon.dispatch_steer` |
 | `held`, `released` | Claude's admission check is holding / released it | Claude status callback |
 | `denied`, `expired`, `refused`, `dropped` | Claude's admission or the daemon refused it | Claude status callback, or `Daemon.receive` |
@@ -73,7 +73,7 @@ Event ordering rule (`Store.event`): a late `submitted`, `queued`, `failed`, `am
 
 ### Normal send
 
-1. The CLI asks its own daemon to send over a local Unix socket (`rpc`). If no daemon runs, it starts one (`ensure_daemon`).
+1. The CLI asks its own daemon to send over its local control endpoint (`rpc`; a Unix socket, or an authenticated named pipe on Windows). If no daemon runs, it starts one (`ensure_daemon`).
 2. The daemon writes the row (`persisted`) and then `claim` moves it to `submitting`. This happens before any provider call.
 3. The transport call is made and its result becomes the next event (`Daemon.outcome` maps provider results to `queued`, `submitted`, `failed` or `ambiguous`; anything unrecognised is `ambiguous`).
 
@@ -139,16 +139,16 @@ What each action needs (`REQUIRED_CAPABILITIES`):
 
 **Bump rule.** Increase `DAEMON_PROTOCOL` when a CLI-visible daemon behavior is added, add a capability name for it, and add it to `REQUIRED_CAPABILITIES` for the actions that need it. Raise `MIN_DAEMON_PROTOCOL` only when older daemons can no longer act safely. See [bridge-daemon-migration.md](bridge-daemon-migration.md) for the operator procedure.
 
-The CLI and daemon talk over a Unix socket in the state directory, one JSON object per line, limited to 1 MiB per request (`read_packet`, `rpc`). The reply is `{"ok": true, "data": ...}` or `{"ok": false, "error": {"code", "message"}}`.
+The CLI and daemon talk over a local control endpoint (a Unix socket in the state directory, or an authenticated named pipe on Windows), one JSON object per line, limited to 1 MiB per request (`read_packet`, `rpc`). The reply is `{"ok": true, "data": ...}` or `{"ok": false, "error": {"code", "message"}}`.
 
 ## 7. Provider surfaces
 
 | Direction | Surface | Module |
 |---|---|---|
-| To Claude | Claude Code's independent-session Unix socket. A frame `{"msgV":1,"type":"user","message":{...},"priority":"next"}` after an `auth` frame with the recipient's peer token. Peer pid, uid and start time are checked before writing. The sender is a bridge-owned endpoint registered under a `chm-` name so Claude can identify it | `transports/claude.py` |
+| To Claude | Claude Code's independent-session Unix socket (on Windows, the recipient's `cc-msg` named pipe; see [operating.md](operating.md)). A frame `{"msgV":1,"type":"user","message":{...},"priority":"next"}` after an `auth` frame with the recipient's peer token. Peer pid, uid and start time are checked before writing. The sender is a bridge-owned endpoint registered under a `chm-` name so Claude can identify it | `transports/claude.py` |
 | From Claude | Status control frames `peer_message_status` (`held`, `denied`, `expired`, `delivered`, `refused`, `dropped`); `delivered` is stored as `released`. The daemon accepts one only from the pid and socket it sent to | `transports/claude.py`, `Daemon.incoming_message` |
 | To Codex | App Server `thread/queue/add` (queue) and `turn/steer` (steer, with `expectedTurnId`) over a WebSocket through `codex app-server proxy`, or JSONL | `transports/codex.py`, `codex/app_server.py`, `codex/websocket.py` |
-| To OMP | Authenticated extension endpoint: named pipe on Windows, Unix socket elsewhere. The extension calls `pi.sendUserMessage(..., { attribution: "agent" })`. `submitted` means OMP accepted the transfer, not that the model handled it | `transports/omp.py`, `extensions/omp/chm.ts` |
+| To OMP | Authenticated extension endpoint: named pipe on Windows, Unix socket elsewhere. The extension calls `pi.sendUserMessage(..., { attribution: "agent" })`. An idle session starts a turn and the result is `submitted`; a busy one queues the message as a follow-up and the result is `queued`. Either means OMP accepted the transfer, not that the model handled it | `transports/omp.py`, `extensions/omp/chm.ts` |
 
 Claude's own `crossSessionInbound` setting decides whether an incoming message is admitted, held for a prompt or refused. `chm doctor` reads it.
 
@@ -163,6 +163,6 @@ A router is used only for a Codex to Claude send where native delivery was impos
 - Ledger events are written after the provider call returns. A crash between the provider call and the event leaves the row at `submitting`, which the daemon never replays; it appears in the `stranded` view and `status --reconcile` can resolve it for Codex. For Claude there is no reconcile: ask the recipient.
 - Incoming Claude status frames pass through a bounded in-memory queue of 256 (`Daemon.__init__`). A frame arriving when it is full is dropped and recorded as an endpoint error, so a row may stay at an older status.
 - Delivery to Claude is `submitted` (a socket write). It is not proof the recipient saw or admitted it.
-- OMP acceptance is `submitted`, not handled. Delivery is queued as OMP's documented `nextTurn`, so it never steers work already streaming. Same-id retries are durably deduplicated in the ledger and also suppressed by the live extension. A lost endpoint reply is `ambiguous` and never replayed blind.
+- OMP acceptance is `submitted` or `queued`, not handled. A busy session receives the message as a follow-up (`deliverAs: "followUp"`, result `queued`) and an idle one starts a turn (result `submitted`), so delivery never steers work already streaming. Same-id retries are durably deduplicated in the ledger and also suppressed by the live extension. A lost endpoint reply is `ambiguous` and never replayed blind.
 - Stale OMP registry records are labelled `stale-registry` and listed only with `chm sessions --all`; discovery does not delete them. A session whose record is stale but whose lease is still held is reported live from the lease.
 - `chm sessions` omits Claude registry entries owned by a chm or cctrl bridge daemon (`<ns>-bridge-` session ids); they are endpoints, not sessions.

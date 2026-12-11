@@ -1,7 +1,8 @@
 > **Provenance.** Imported from `docs/findings/native-agent-messaging-claude.md` in https://github.com/aberhamm/cctrl at commit 39e5fe5 (MIT),
 > where it was written as investigation notes for cctrl's bridge. Edited for this repository: cctrl-specific sections,
-> internal paths, private machine names and local thread ids were removed. The provider findings are unchanged and are
-> Windows named-pipe findings are pinned to Claude Code 2.1.336; the earlier Unix findings are pinned to Claude Code 2.1.325 and Codex 0.167.0. Re-verify them before relying on newer builds.
+> internal paths, private machine names and local thread ids were removed. The notes have since been updated in this repository
+> (verification notes, Windows, OMP). The main reference describes Claude Code 2.1.325 (and Codex 0.167.0 where it mentions Codex);
+> the Windows named-pipe section is pinned to Claude Code 2.1.336. Re-verify both before relying on newer builds.
 
 # Claude Code messaging wire reference
 

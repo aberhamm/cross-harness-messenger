@@ -466,5 +466,12 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     if args.json_output:
         print(json.dumps(document, sort_keys=True))
     else:
-        print(_table(document))
+        _print_text(_table(document))
     return 0
+
+
+def _print_text(text: str) -> None:
+    """Print text the console encoding can't represent (emoji in a session
+    title on a Windows cp1252 pipe) with replacement characters, not a crash."""
+    encoding = getattr(sys.stdout, "encoding", None) or "utf-8"
+    print(text.encode(encoding, errors="replace").decode(encoding, errors="replace"))
