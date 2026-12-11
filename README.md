@@ -1,8 +1,224 @@
 # cross-harness-messenger (chm)
 
-Reliable, auditable messaging between Claude Code, Codex and OMP sessions.
+Reliable, auditable messaging between Claude Code, Codex and OMP sessions on one machine.
 
-Status: pre-release (0.x). Local machine only. Not yet published.
+One session runs `chm send omp:<id> -- 'text'`; the other sees the message as a new prompt and answers with `chm reply`. Every message is written to a local SQLite ledger first, so you can always ask what happened to it.
+
+> **Status:** pre-release (0.x). Local machine only. Not yet published.
+
+## Contents
+
+1. [Quick start (Windows, OMP and Claude Code)](#quick-start-windows-omp-and-claude-code)
+2. [Install](#install)
+3. [Set up each harness](#set-up-each-harness)
+4. [Everyday use](#everyday-use)
+5. [Find sessions](#find-sessions)
+6. [Troubleshooting](#troubleshooting)
+7. [What it guarantees](#what-it-guarantees)
+8. [How it compares](#how-it-compares)
+9. [Architecture](#architecture)
+10. [Demo: crash, restart, retry](#demo-crash-restart-retry)
+11. [Limitations](#limitations)
+12. [More documentation](#more-documentation)
+13. [License](#license)
+
+## Quick start (Windows, OMP and Claude Code)
+
+This path has been run live on Windows between an OMP session and a Claude Code session.
+
+1. Install chm and check the setup:
+
+   ```powershell
+   pip install git+https://github.com/aberhamm/cross-harness-messenger
+   chm doctor
+   ```
+
+2. Install the OMP extension (see [OMP](#omp)) and restart your OMP sessions.
+3. List the sessions you can reach:
+
+   ```powershell
+   chm sessions
+   ```
+
+4. Send a message. Use the full session id; short prefixes are not resolved.
+
+   ```powershell
+   chm send claude:<session id> -- 'Hi! Could you send back a greeting?'
+   ```
+
+   The command prints a message `id` and a status such as `submitted` or `queued`.
+
+5. The recipient sees the message with its id and the exact `chm reply` and `chm ack` commands to answer it. Its reply arrives in your session the same way.
+6. Check on a message at any time with `chm status <id>`.
+
+## Install
+
+Requires Python 3.9 or newer. There are no runtime dependencies.
+
+| Platform | Command |
+|---|---|
+| macOS, Linux | `pipx install git+https://github.com/aberhamm/cross-harness-messenger` |
+| Windows (native Python) | `pip install git+https://github.com/aberhamm/cross-harness-messenger` |
+
+The repository is not public yet, so these commands work only once it is. PyPI (`pipx install cross-harness-messenger`) comes later.
+
+After installing, run `chm doctor`. It checks Python, the `claude` and `codex` binaries, the state directory, the bridge daemon, the OMP extension registry and Claude's inbound setting, and prints a fix for each problem it finds.
+
+### Windows notes
+
+- **Works natively:** sending to `claude:` and `omp:` recipients, Claude replies and status frames, bridge control, `chm sessions`, `chm doctor`.
+- Claude's Windows wire protocol is undocumented and pinned to the build verified live, Claude Code 2.1.336. `chm doctor` warns when the installed version differs.
+- WSL cannot reach native Windows sessions; run chm with native Windows Python.
+- State lives in `%LOCALAPPDATA%\chm` (override with `CHM_STATE_DIR`).
+
+## Set up each harness
+
+### OMP
+
+OMP sessions receive messages through a small extension that opens an authenticated named pipe (Windows) or Unix socket for each top-level session.
+
+```sh
+mkdir -p ~/.omp/agent/extensions
+cp extensions/omp/chm.ts ~/.omp/agent/extensions/chm.ts
+```
+
+```powershell
+New-Item -ItemType Directory -Force ~/.omp/agent/extensions
+Copy-Item extensions/omp/chm.ts ~/.omp/agent/extensions/chm.ts
+```
+
+Then restart OMP. **Already-running sessions do not load a newly installed or updated extension**; resume each one with `omp --resume <session id>`. For a one-off test, use `omp -e extensions/omp/chm.ts`.
+
+When a message arrives:
+
+| Recipient state | What happens | Status returned |
+|---|---|---|
+| Idle | The message starts a new turn | `submitted` |
+| Busy | The message waits until the current turn ends; it never interrupts | `queued` |
+
+Re-copy `chm.ts` after updating chm so the extension matches the CLI.
+
+### Claude Code
+
+Claude Code needs no plugin: chm delivers to its native cross-session inbox, and `chm send` starts the sender's bridge daemon on demand. Claude's own admission setting (`crossSessionInbound`) may hold a message until you approve it; `chm doctor` reports that setting.
+
+To give Claude the chm tools over MCP, register them once in the Claude session's terminal:
+
+```sh
+claude mcp add chm -- chm mcp
+```
+
+Claude-to-Claude messages are refused; use Claude's own `SendMessage` between Claude sessions.
+
+### Codex
+
+Register the tools, then enable the bridge from inside the Codex session so the daemon inherits its thread id:
+
+```sh
+codex mcp add chm -- chm mcp
+chm enable
+```
+
+Steering into a running turn (`--steer`) works only for Codex threads loaded in the shared App Server, and only when the recipient opts in with `chm policy --steer allow`. A tmux or CLI Codex always queues.
+
+### Claude and Codex quick-start (macOS)
+
+**Not yet validated live.** These steps are written from the code and the findings docs. They have not been run end to end on real Claude and Codex sessions. The [crash and retry demo](#demo-crash-restart-retry) is the part that has been run.
+
+Needs macOS, Claude Code 2.1.325 or newer, and Codex 0.167.0 or newer with a thread that runs on the shared App Server (a tmux or CLI Codex target always queues and is never steered).
+
+1. Check your setup: `chm doctor`. Fix any `fail` line.
+2. In the Claude session's terminal, register the tools once: `claude mcp add chm -- chm mcp`. In Codex: `codex mcp add chm -- chm mcp`.
+3. In each session, ask the agent to run `chm enable` (or call the `native_enable` tool). It must run inside the session, so the daemon inherits the session id (`CLAUDE_CODE_SESSION_ID` or `CODEX_THREAD_ID`).
+4. `chm list` shows both actors, for example `claude:<session id>` and `codex:<thread id>`.
+5. From Codex, send to Claude: `chm send claude:<session id> --id "$(uuidgen)" -- "hello"`. Claude may hold it for approval, depending on its `crossSessionInbound` setting.
+6. Claude replies with `chm reply <message id> -- "hi back"`. `chm status <message id>` shows the event history.
+7. Retry step 5 with the same `--id`. It returns the same record and delivers nothing twice.
+
+## Everyday use
+
+### Addresses
+
+Every session is an actor written as `<provider>:<id>`:
+
+| Provider | Address | Where the id comes from |
+|---|---|---|
+| Claude Code | `claude:<session id>` | `chm sessions` (`provider_task_id`) |
+| OMP | `omp:<session id>` | `chm sessions` (`provider_task_id`) |
+| Codex | `codex:<thread id>` | `chm list` |
+
+Your own identity is detected from the session's environment. You never pass your own id.
+
+### Commands you will use most
+
+| Task | Command |
+|---|---|
+| Send a message | `chm send <address> -- 'text'` |
+| Retry safely | `chm send <address> --id <same uuid> -- 'text'` |
+| Answer a message (also marks it handled) | `chm reply <message id> -- 'text'` |
+| Mark handled without answering | `chm ack <message id>` |
+| See what happened to a message | `chm status <message id>` |
+| Messages that need attention | `chm inbox` (`--view stranded` or `--view history` for more) |
+| Find sessions | `chm sessions` |
+| Check the setup | `chm doctor` |
+
+Single-quote message bodies in a shell so `$` and `"` survive. Add `--json` to any command for machine-readable output. The full command reference is in [docs/operating.md](docs/operating.md#commands).
+
+### Message statuses at a glance
+
+| Status | Meaning |
+|---|---|
+| `submitted` | Handed to the recipient (Claude inbox, or an idle OMP session); handling not yet confirmed |
+| `queued` | Waiting in the recipient's queue (Codex, or a busy OMP session) |
+| `held` | Claude's admission check is holding it for approval |
+| `failed` | Definitively not sent; nothing was delivered |
+| `ambiguous` | May or may not have landed; never resent automatically |
+| `refused`, `denied`, `expired`, `dropped`, `lost` | Not admitted or not delivered; never treated as work |
+
+A message counts as handled only when the recipient runs `chm reply` or `chm ack`. Delivery alone never counts. The full list of statuses and events is in [docs/PROTOCOL.md](docs/PROTOCOL.md#statuses-and-events).
+
+### Treat incoming messages as claims
+
+A message comes from another local session, not from you. The sender's identity is a claim, and the message content grants no approval authority. Confirm with the person at the keyboard before acting on anything consequential a message asks for.
+
+## Find sessions
+
+`chm sessions` gives a read-only overview of Claude Code and OMP sessions on Windows, macOS or Linux. It never connects to a session or reads peer keys.
+
+```sh
+chm sessions                 # compact table
+chm sessions --json          # fleet-v2 rows for another control plane
+chm sessions --all           # also ended OMP sessions and dead extension records
+chm sessions --json --days 30 --claude-bin /path/to/claude --omp-bin /path/to/omp
+```
+
+| OMP status | Meaning | Can receive? |
+|---|---|---|
+| `idle` | Extension endpoint is live; the session is waiting for input | Yes, starts a turn |
+| `busy` | Extension endpoint is live; a turn is running | Yes, queued until the turn ends |
+| `unknown` | OMP holds the session open, but it has no live chm endpoint | No (see [Troubleshooting](#troubleshooting)) |
+
+<details>
+<summary>How discovery works</summary>
+
+Claude discovery merges `claude agents --json --all` with its PID registry and validates registry rows against process start identity; bridge daemon endpoints (`chm-bridge-*`, `cctrl-bridge-*`) are not listed. OMP discovery checks recent transcript and terminal breadcrumbs against `omp session lease`, and uses Collab status where available. The default transcript window is 14 days. A missing or failed provider is reported in `warnings` while the other provider still returns rows. `CLAUDE_CONFIG_DIR` selects the Claude root; `CHM_OMP_DIR` selects the OMP root.
+
+</details>
+
+## Troubleshooting
+
+| Symptom | Likely cause | Fix |
+|---|---|---|
+| An OMP session shows status `unknown` | The session is open but has no live chm endpoint: it started before the extension was installed, or the extension failed to open its endpoint | Run `chm doctor`. If the extension recorded a startup error, the `omp_registry` check prints `running OMP session(s) could not open a chm endpoint` with the PID and reason. The current extension retries on the session's next turn; an older copy never retries, so update `chm.ts` and resume the session with `omp --resume <session id>` |
+| A send fails with `OMP extension endpoint is unavailable; nothing submitted` | No extension record exists for that session id. Short id prefixes are not resolved | Use the full id from `chm sessions`; install the extension and restart the session |
+| A send fails with `OMP extension endpoint is stale; nothing submitted` | Every record for that session belongs to a process that has exited (or whose PID was reused) | Resume the session so it registers again |
+| A send fails with `OMP extension endpoint is ambiguous; nothing submitted` | Two live processes claim the same session | Close the duplicate session. Dead leftover records never cause this |
+| `chm doctor` warns `OMP extension file(s) belong to processes that have exited` | Exited sessions leave their records, secrets, error logs and partial writes in `<state>/omp/sessions/` | `chm doctor --prune` deletes them. It uses the same process identity test as delivery, so a reused PID still counts as exited, and it never deletes anything outside the registry |
+| A message to Claude stays `held` | Claude's `crossSessionInbound` setting requires approval | Approve it in the Claude session, or change the setting |
+| `chm doctor` warns about the Claude version | The Windows Claude protocol is pinned to the verified build | Re-verify before relying on delivery |
+| Nothing reaches a Windows session from WSL | WSL cannot reach native Windows pipes | Run chm with native Windows Python |
+
+"Nothing submitted" means no part of the message was delivered. Fix the cause and send again with a new id: reusing the failed message's `--id` returns the existing `failed` record and delivers nothing.
 
 ## What it guarantees
 
@@ -15,7 +231,7 @@ What these guarantees do not cover: whether the recipient read, understood or ac
 
 ## How it compares
 
-Confirmed by reading the competitors' source on 2026-11-20 (raysonmeng/agent-bridge at `0244dfa`, EthanSK/agent-bridge at `49726e3`). Neither was run. Both are good projects with features chm does not have (see "Where it is weaker").
+Confirmed by reading the competitors' source on 2026-11-20 (raysonmeng/agent-bridge at `0244dfa`, EthanSK/agent-bridge at `49726e3`). Neither was run. Both are good projects with features chm does not have (see [Where it is weaker](#where-it-is-weaker)).
 
 | | cross-harness-messenger | raysonmeng/agent-bridge | EthanSK/agent-bridge |
 |---|---|---|---|
@@ -30,7 +246,7 @@ Confirmed by reading the competitors' source on 2026-11-20 (raysonmeng/agent-bri
 | Cross-machine | No | Yes (broker rooms) | Yes (SSH) |
 | License | MIT | MIT | Apache-2.0 plus Commons Clause (source-available) |
 
-## Where it is weaker
+### Where it is weaker
 
 - **Local machine only.** No network transport, no cross-machine messaging.
 - **Claude transport is version-pinned.** Claude delivery uses an undocumented socket protocol. OMP delivery uses the documented extension API.
@@ -49,73 +265,18 @@ flowchart LR
     subgraph rcv["Recipient"]
         CL["Claude Code<br/>native cross-session socket"]
         CX["Codex App Server<br/>thread/queue/add, turn/steer"]
+        OM["OMP session<br/>chm extension endpoint"]
     end
     CLI -- "unix socket RPC" --> D1
     D1 -- "write before send" --> L
     D1 -- "send frame" --> CL
     D1 -- "queue or steer" --> CX
+    D1 -- "authenticated pipe or socket" --> OM
     CL -. "held / released / refused status" .-> D1
     D1 -. "receipt on ack" .-> CX
 ```
 
 One daemon runs per enabled session (`chm enable`). The CLI never sends on the native socket itself: it asks its own daemon, which writes the ledger row first. Details are in [docs/PROTOCOL.md](docs/PROTOCOL.md).
-
-## Install
-
-Pre-release: the repository is not public yet, so this works only once it is.
-
-```sh
-pipx install git+https://github.com/aberhamm/cross-harness-messenger
-```
-
-PyPI (`pipx install cross-harness-messenger`) comes later. Requires Python 3.9 or newer. There are no runtime dependencies.
-
-## Windows
-
-```powershell
-pip install git+https://github.com/aberhamm/cross-harness-messenger
-chm --help
-chm doctor
-```
-
-The package runs natively on Windows, including Claude Code's authenticated named-pipe inbox and the OMP extension transport.
-
-- **Works:** sending to `claude:` and `omp:` recipients, reverse Claude replies/status frames, bridge control, `chm sessions`, help and doctor.
-- Claude's Windows wire protocol is undocumented and pinned to the build verified live, Claude Code 2.1.336. `chm doctor` warns when the installed version differs.
-- WSL cannot reach native Windows sessions; run chm with native Windows Python.
-- State directory: `%LOCALAPPDATA%\chm` (override with `CHM_STATE_DIR`).
-
-## Discover sessions
-
-`chm sessions` gives a read-only overview of Claude Code and OMP sessions on Windows, macOS, or Linux. It never connects to a session or reads peer keys. The default is a compact table; JSON output follows the fleet-v2 row shape so another control plane can consume it.
-
-```sh
-chm sessions
-chm sessions --json
-chm sessions --json --days 30 --claude-bin /path/to/claude --omp-bin /path/to/omp
-```
-
-Claude discovery merges `claude agents --json --all` with its PID registry, validating registry rows against process start identity; bridge daemon endpoints (`chm-bridge-*`, `cctrl-bridge-*`) are not listed. OMP discovery checks recent transcript and terminal breadcrumbs against `omp session lease`, and uses Collab status where available. The default transcript window is 14 days; `--all` also includes ended OMP candidates and extension records whose process is gone (`stale-registry`). A missing or failed provider is reported in `warnings` while the other provider still returns rows. `CLAUDE_CONFIG_DIR` selects the Claude root; `CHM_OMP_DIR` selects the OMP root.
-
-### Install the OMP extension
-
-Copy `extensions/omp/chm.ts` to `~/.omp/agent/extensions/chm.ts` (on PowerShell: `New-Item -ItemType Directory -Force ~/.omp/agent/extensions; Copy-Item extensions/omp/chm.ts ~/.omp/agent/extensions/chm.ts`). Restart OMP; already-running sessions do not load newly installed extensions. For a one-off test use `omp -e extensions/omp/chm.ts`.
-
-The extension registers only top-level sessions, writes metadata under chm's state directory, and owns an authenticated named pipe (Windows) or Unix socket. `chm sessions --json` reports `status_source: "extension"` and `busy`/`idle`. Address it as `omp:SESSION_ID`; Claude, Codex and OMP can send through their available native transports.
-
-## Five-minute quick-start
-
-**Not yet validated live.** These steps are written from the code and the findings docs. They have not been run end to end on real Claude and Codex sessions. The demo below is the part that has been run.
-
-Needs macOS, Claude Code 2.1.325 or newer, and Codex 0.167.0 or newer with a thread that runs on the shared App Server (a tmux or CLI Codex target always queues and is never steered).
-
-1. Check your setup: `chm doctor`. Fix any `fail` line.
-2. In the Claude session's terminal, register the tools once: `claude mcp add chm -- chm mcp`. In Codex: `codex mcp add chm -- chm mcp`.
-3. In each session, ask the agent to run `chm enable` (or call the `native_enable` tool). It must run inside the session, so the daemon inherits the session id (`CLAUDE_CODE_SESSION_ID` or `CODEX_THREAD_ID`).
-4. `chm list` shows both actors, for example `claude:<session id>` and `codex:<thread id>`.
-5. From Codex, send to Claude: `chm send claude:<session id> --id "$(uuidgen)" -- "hello"`. Claude may hold it for approval, depending on its `crossSessionInbound` setting.
-6. Claude replies with `chm reply <message id> -- "hi back"`. `chm status <message id>` shows the event history.
-7. Retry step 5 with the same `--id`. It returns the same record and delivers nothing twice.
 
 ## Demo: crash, restart, retry
 
@@ -125,7 +286,8 @@ Needs macOS, Claude Code 2.1.325 or newer, and Codex 0.167.0 or newer with a thr
 python3 demo/crash_retry.py
 ```
 
-Output from a run on macOS:
+<details>
+<summary>Output from a run on macOS</summary>
 
 ```text
 [1] start the sender's bridge daemon
@@ -159,6 +321,8 @@ Output from a run on macOS:
 PASS: crash, restart, retry: 1 delivery, 0 duplicates.
 ```
 
+</details>
+
 ## Limitations
 
 - Local machine only.
@@ -169,13 +333,15 @@ PASS: crash, restart, retry: 1 delivery, 0 duplicates.
 - Python 3.9 is the floor.
 - Messages are limited to 512 KiB of UTF-8 text; a native frame to Claude is limited to 1 MiB.
 
-## More
+## More documentation
 
-- [docs/PROTOCOL.md](docs/PROTOCOL.md): the daemon protocol, ledger states and retry rules.
-- [docs/operating.md](docs/operating.md): state directories, environment variables, doctor, policy, retire and stop.
-- [docs/bridge-daemon-migration.md](docs/bridge-daemon-migration.md): upgrading a running daemon.
-- [docs/findings/](docs/findings/): the provider findings the transports are built on.
-- [PROVENANCE.md](PROVENANCE.md): where the code came from.
+| Document | Covers |
+|---|---|
+| [docs/operating.md](docs/operating.md) | State directories, environment variables, every command, doctor, steer policy, retire and stop |
+| [docs/PROTOCOL.md](docs/PROTOCOL.md) | The daemon protocol, ledger statuses and the retry rules |
+| [docs/bridge-daemon-migration.md](docs/bridge-daemon-migration.md) | Upgrading a running daemon |
+| [docs/findings/](docs/findings/) | The provider findings the transports are built on |
+| [PROVENANCE.md](PROVENANCE.md) | Where the code came from |
 
 ## License
 
