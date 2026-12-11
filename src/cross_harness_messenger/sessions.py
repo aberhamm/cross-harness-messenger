@@ -301,7 +301,13 @@ def collect_omp(root: Path, binary: str, days: int, include_all: bool,
             session_id, pid = _text(record.get("session_id")), _integer(record.get("pid"))
             if not session_id or pid is None:
                 raise ValueError("missing session_id or pid")
-            extension[session_id] = {**record, "valid": process_matches(info(pid), record)}
+            entry = {**record, "valid": process_matches(info(pid), record)}
+            # A restarted or resumed session leaves its old record behind;
+            # never let a dead leftover replace the record of the live process.
+            previous = extension.get(session_id)
+            if previous and previous["valid"] and not entry["valid"]:
+                continue
+            extension[session_id] = entry
             candidate = candidates.setdefault(session_id, {})
             candidate["cwd"] = _text(record.get("cwd")) or candidate.get("cwd")
             candidate["transcript"] = _text(record.get("session_file")) or candidate.get("transcript")

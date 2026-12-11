@@ -96,68 +96,89 @@ async function removeFiles(): Promise<void> {
 	recordPath = secretPath = undefined;
 }
 
+async function logFailure(error: unknown): Promise<void> {
+	// The endpoint is optional, so a failure must not break the session; leave
+	// the reason where `chm doctor` and a person can find it. Never logs secrets.
+	try {
+		const directory = join(stateRoot(), "omp", "sessions");
+		await mkdir(directory, { recursive: true, mode: 0o700 });
+		const message = error instanceof Error ? `${error.name}: ${error.message}` : String(error);
+		await Bun.write(join(directory, `${process.pid}.error.log`), `${new Date().toISOString()} ${message}\n`);
+	} catch {}
+}
+
+async function startEndpoint(pi: ExtensionAPI, ctx: ExtensionContext): Promise<void> {
+	try {
+		current = ctx;
+		process.env.CHM_OMP_SESSION_ID = ctx.sessionManager.getSessionId();
+		const directory = join(stateRoot(), "omp", "sessions");
+		const key = randomBytes(16).toString("hex");
+		const namespace = (process.env.CHM_NAMESPACE || "chm").replace(/[^a-z0-9]/g, "");
+		recordPath = join(directory, `${process.pid}.json`);
+		secretPath = join(directory, `${process.pid}.secret.json`);
+		const secret = randomBytes(32).toString("base64url");
+		await privateWrite(secretPath, { version: VERSION, secret });
+		endpointName = process.platform === "win32"
+			? `\\\\.\\pipe\\${namespace}-omp-${process.pid}-${key}`
+			: join(directory, `${process.pid}-${key}.sock`);
+		server = Bun.listen({
+			unix: endpointName,
+			socket: {
+				data(socket, chunk) {
+					try {
+						const previous = pending.get(socket) || Buffer.alloc(0);
+						if (previous.byteLength + chunk.byteLength > MAX_PACKET) throw new Error("invalid packet");
+						const raw = Buffer.concat([previous, Buffer.from(chunk)]);
+						const newline = raw.indexOf(0x0a);
+						if (newline < 0) {
+							pending.set(socket, raw);
+							return;
+						}
+						pending.delete(socket);
+						const request = JSON.parse(raw.subarray(0, newline).toString("utf8")) as Record<string, unknown>;
+						if (request.secret !== secret) throw new Error("authentication failed");
+						if (typeof request.client_id !== "string" || typeof request.text !== "string") throw new Error("invalid request");
+						// Idle: a plain prompt starts a turn. Running: followUp waits for the
+						// turn to end instead of steering it (omission would steer).
+						const idle = current?.isIdle() ?? false;
+						const duplicate = delivered.has(request.client_id);
+						if (!duplicate) {
+							delivered.add(request.client_id);
+							pi.sendUserMessage(request.text, idle
+								? { attribution: "agent" }
+								: { attribution: "agent", deliverAs: "followUp" });
+						}
+						socket.write(JSON.stringify({ ok: true, status: idle ? "submitted" : "queued", duplicate }) + "\n");
+						socket.end();
+					} catch (error) {
+						pending.delete(socket);
+						socket.write(JSON.stringify({ ok: false, error: error instanceof Error ? error.message : "invalid request" }) + "\n");
+						socket.end();
+					}
+				},
+			},
+		});
+		if (process.platform !== "win32") await chmod(endpointName, 0o600);
+		await writeRecord(pi, ctx);
+		await unlink(join(directory, `${process.pid}.error.log`)).catch(() => undefined);
+	} catch (error) {
+		await removeFiles().catch(() => undefined);
+		await logFailure(error);
+	}
+}
+
 export default function chm(pi: ExtensionAPI) {
 	pi.on("session_start", async (_event, ctx) => {
 		if (ctx.agent.kind === "sub") return;
-		try {
-			current = ctx;
-			process.env.CHM_OMP_SESSION_ID = ctx.sessionManager.getSessionId();
-			const directory = join(stateRoot(), "omp", "sessions");
-			const key = randomBytes(16).toString("hex");
-			const namespace = (process.env.CHM_NAMESPACE || "chm").replace(/[^a-z0-9]/g, "");
-			recordPath = join(directory, `${process.pid}.json`);
-			secretPath = join(directory, `${process.pid}.secret.json`);
-			const secret = randomBytes(32).toString("base64url");
-			await privateWrite(secretPath, { version: VERSION, secret });
-			endpointName = process.platform === "win32"
-				? `\\\\.\\pipe\\${namespace}-omp-${process.pid}-${key}`
-				: join(directory, `${process.pid}-${key}.sock`);
-			server = Bun.listen({
-				unix: endpointName,
-				socket: {
-					data(socket, chunk) {
-						try {
-							const previous = pending.get(socket) || Buffer.alloc(0);
-							if (previous.byteLength + chunk.byteLength > MAX_PACKET) throw new Error("invalid packet");
-							const raw = Buffer.concat([previous, Buffer.from(chunk)]);
-							const newline = raw.indexOf(0x0a);
-							if (newline < 0) {
-								pending.set(socket, raw);
-								return;
-							}
-							pending.delete(socket);
-							const request = JSON.parse(raw.subarray(0, newline).toString("utf8")) as Record<string, unknown>;
-							if (request.secret !== secret) throw new Error("authentication failed");
-							if (typeof request.client_id !== "string" || typeof request.text !== "string") throw new Error("invalid request");
-							// Idle: a plain prompt starts a turn. Running: followUp waits for the
-							// turn to end instead of steering it (omission would steer).
-							const idle = current?.isIdle() ?? false;
-							const duplicate = delivered.has(request.client_id);
-							if (!duplicate) {
-								delivered.add(request.client_id);
-								pi.sendUserMessage(request.text, idle
-									? { attribution: "agent" }
-									: { attribution: "agent", deliverAs: "followUp" });
-							}
-							socket.write(JSON.stringify({ ok: true, status: idle ? "submitted" : "queued", duplicate }) + "\n");
-							socket.end();
-						} catch (error) {
-							pending.delete(socket);
-							socket.write(JSON.stringify({ ok: false, error: error instanceof Error ? error.message : "invalid request" }) + "\n");
-							socket.end();
-						}
-					},
-				},
-			});
-			if (process.platform !== "win32") await chmod(endpointName, 0o600);
-			await writeRecord(pi, ctx);
-		} catch {
-			await removeFiles().catch(() => undefined);
-		}
+		await startEndpoint(pi, ctx);
 	});
 	pi.on("agent_start", async (_event, ctx) => {
 		if (ctx.agent.kind === "sub") return;
-		try { busy = true; await writeRecord(pi, ctx); } catch {}
+		busy = true;
+		// A failed start used to leave the session unreachable for its whole
+		// life; retry whenever the session does work.
+		if (!server) await startEndpoint(pi, ctx);
+		try { await writeRecord(pi, ctx); } catch {}
 	});
 	pi.on("agent_end", async (_event, ctx) => {
 		if (ctx.agent.kind === "sub") return;
@@ -165,6 +186,7 @@ export default function chm(pi: ExtensionAPI) {
 	});
 	pi.on("session_switch", async (_event, ctx) => {
 		if (ctx.agent.kind === "sub") return;
+		if (!server) await startEndpoint(pi, ctx);
 		try { current = ctx; process.env.CHM_OMP_SESSION_ID = ctx.sessionManager.getSessionId(); busy = !ctx.isIdle(); await writeRecord(pi, ctx); } catch {}
 	});
 	pi.on("session_shutdown", async (_event, ctx) => {

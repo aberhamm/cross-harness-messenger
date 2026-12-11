@@ -56,11 +56,11 @@ Global options go before the verb: `--namespace`, `--cli`, `--fallback`, `--code
 | `chm retire --handled [--dry-run]` | retire Codex queue copies of messages you already handled |
 | `chm stop` | stop this session's daemon |
 | `chm mcp` | serve the seven tools over stdio (below) |
-| `chm doctor [--json] [--timeout S]` | check the setup |
+| `chm doctor [--json] [--timeout S] [--prune]` | check the setup; `--prune` removes dead OMP records |
 
 ## doctor
 
-`chm doctor` is read-only. It prints one line per check and exits 1 if any check fails (`doctor.py`).
+`chm doctor` is read-only unless you pass `--prune`. It prints one line per check and exits 1 if any check fails (`doctor.py`).
 
 | Check | Fails when |
 |---|---|
@@ -68,6 +68,7 @@ Global options go before the verb: `--namespace`, `--cli`, `--fallback`, `--code
 | `claude`, `codex` | older than the pinned baseline (Claude 2.1.325, Codex 0.167.0). A newer version passes with a note to re-check. Missing, unparseable or timed-out is a warning |
 | `state_dir` | exists but is not a writable directory, or cannot be created |
 | `daemon` | never fails; reports whether a daemon runs and whether its protocol is outdated |
+| `omp_registry` | never fails. Warns about records in `<root>/omp/sessions/` whose process exited or whose PID was reused (`--prune` deletes them, their secrets, and failure logs or partial `.tmp` writes from exited processes), and about running OMP sessions whose extension logged an endpoint failure in `<pid>.error.log` |
 | `claude_inbound` | Claude's `crossSessionInbound` is `refuse`. `hold` is a warning (messages wait for an approval prompt and are dropped after 5 minutes); `accept` or unset is ok. Managed settings win over user settings |
 
 ## Steering: policy

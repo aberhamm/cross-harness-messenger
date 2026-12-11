@@ -136,6 +136,26 @@ class SessionsCase(unittest.TestCase):
                          (row["status"], row["status_source"], row["lifecycle_state"], row["confidence"]))
         self.assertTrue(path.exists())
 
+    def test_omp_leftover_record_never_hides_the_live_one(self):
+        # A restart leaves the old record behind; whichever file is read last,
+        # the live process's record must win.
+        self.omp_registry(70, "live-first", "100")
+        self.omp_registry(71, "live-first", "gone")
+        self.omp_registry(80, "live-last", "gone")
+        self.omp_registry(81, "live-last", "200")
+        claude = self.executable("claude", {"agents --json --all": []})
+        omp = self.executable("omp", {
+            "session lease --json -- live-first live-last": {"held": [], "unknown": []},
+            "collab list --json": {"hosts": []},
+        })
+        starts = {70: "100", 81: "200"}
+        rows = {row["provider_task_id"]: row for row in self.collect(
+            claude, omp, lambda pid: ProcessInfo(pid, 1, "omp.exe", starts.get(pid, "other")))["sessions"]}
+        self.assertEqual(("extension", "live", 70),
+                         (rows["live-first"]["status_source"], rows["live-first"]["lifecycle_state"], rows["live-first"]["pid"]))
+        self.assertEqual(("extension", "live", 81),
+                         (rows["live-last"]["status_source"], rows["live-last"]["lifecycle_state"], rows["live-last"]["pid"]))
+
     def test_omp_extension_and_subagent_transcript_produce_one_row(self):
         self.omp_registry(64, "parent-extension", "100")
         parent = self.transcript("parent-extension")

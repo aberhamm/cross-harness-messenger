@@ -1,8 +1,10 @@
-"""`chm doctor`: read-only checks of everything the bridge depends on.
+"""`chm doctor`: checks of everything the bridge depends on.
 
-It never writes to Claude or Codex configuration, never starts or stops a
-daemon and never sends a message. The one write is a throwaway probe file inside
-an already existing state directory, to prove the directory is writable.
+Read-only unless `--prune` is given. It never writes to Claude or Codex
+configuration, never starts or stops a daemon and never sends a message. Without
+`--prune` the one write is a throwaway probe file inside an already existing
+state directory, to prove the directory is writable. With `--prune` it also
+deletes OMP extension files left behind by processes that have exited.
 
 Statuses: ok, warn (works, but look at it), fail (the bridge will not work).
 The exit code is 1 when any check fails and 0 otherwise.
@@ -219,7 +221,29 @@ def check_inbound() -> Dict[str, Any]:
                   "crossSessionInbound=refuse: Claude rejects every incoming bridge message", fix, **extra)
 
 
-def run_checks(timeout: float = DEFAULT_TIMEOUT, root: Optional[Path] = None) -> Dict[str, Any]:
+def check_omp_registry(root: Path, prune: bool = False) -> Dict[str, Any]:
+    """Report (and with prune, remove) OMP extension records whose process is gone."""
+    from .transports import omp
+    try:
+        dead = omp.prune_records(root, dry_run=not prune)
+        failures = omp.endpoint_failures(root)
+    except OSError as exc:
+        return _check("omp_registry", "warn", f"could not read the OMP extension registry ({exc})")
+    if failures:
+        detail = "; ".join(f"pid {pid}: {reason}" for pid, reason in sorted(failures.items()))
+        return _check("omp_registry", "warn", f"{len(failures)} running OMP session(s) could not open a chm endpoint "
+                      f"({detail})", fix="fix the cause above; the extension retries on the session's next turn",
+                      failures={str(pid): reason for pid, reason in failures.items()}, dead=sorted(p.name for p in dead))
+    if not dead:
+        return _check("omp_registry", "ok", "no dead OMP extension records")
+    names = sorted(path.name for path in dead)
+    if prune:
+        return _check("omp_registry", "ok", f"pruned {len(dead)} leftover OMP extension file(s)", pruned=names)
+    return _check("omp_registry", "warn", f"{len(dead)} OMP extension file(s) belong to processes that have exited",
+                  fix="run `chm doctor --prune` to remove them", dead=names)
+
+
+def run_checks(timeout: float = DEFAULT_TIMEOUT, root: Optional[Path] = None, prune: bool = False) -> Dict[str, Any]:
     state_root = root or ns.current().state_root()
     checks = [
         check_python(),
@@ -227,6 +251,7 @@ def run_checks(timeout: float = DEFAULT_TIMEOUT, root: Optional[Path] = None) ->
         check_tool("codex", CODEX_BASELINE, ns.env_get("CODEX_BIN") or None, timeout),
         check_state_dir(state_root),
         check_daemon(state_root),
+        check_omp_registry(state_root, prune),
         check_inbound(),
     ]
     if IS_WINDOWS:
@@ -264,9 +289,12 @@ def main(argv: Sequence[str], root: Optional[Path] = None) -> int:
         default_timeout = DEFAULT_TIMEOUT
     parser.add_argument("--timeout", type=float, default=default_timeout, metavar="SECONDS",
                         help=f"limit for each --version probe (default {DEFAULT_TIMEOUT:g}, or CHM_DOCTOR_TIMEOUT)")
+    parser.add_argument("--prune", action="store_true",
+                        help="delete OMP extension records, failure logs and partial writes left by processes "
+                             "that have exited (or whose PID was reused)")
     args = parser.parse_args(list(argv))
     if args.timeout <= 0:
         parser.error("--timeout must be positive")
-    report = run_checks(args.timeout, root)
+    report = run_checks(args.timeout, root, prune=args.prune)
     print(json.dumps(report, ensure_ascii=False) if args.json else render(report))
     return 0 if report["ok"] else 1

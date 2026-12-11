@@ -72,6 +72,64 @@ class OmpTransportTests(unittest.TestCase):
         self.assertFalse(matches("2026-12-10T22:08:30+00:00"))  # started after the record: reused PID
         self.assertFalse(matches("2026-12-10T21:58:00+00:00"))  # implausibly early
 
+    def write_record(self, pid, start, session_id="session-7"):
+        secret = self.directory / f"{pid}.secret.json"
+        secret.write_text(json.dumps({"version": 1, "secret": "s"}), encoding="utf-8")
+        path = self.directory / f"{pid}.json"
+        path.write_text(json.dumps({**self.record, "pid": pid, "process_start": start,
+                                    "session_id": session_id, "secret_file": str(secret)}), encoding="utf-8")
+        for item in (secret, path):
+            item.chmod(0o600)
+        return path, secret
+
+    @staticmethod
+    def lookup(starts):
+        return lambda pid: ProcessInfo(pid, 1, "omp.exe", starts[pid]) if pid in starts else None
+
+    def test_leftover_record_does_not_block_live_session(self):
+        self.write_record(8, "old")  # restarted: pid 8 no longer runs
+        with mock.patch.object(omp, "process_info", side_effect=self.lookup({7: "100"})):
+            self.assertEqual(7, omp.endpoint_record("session-7", self.root)["pid"])
+
+    def test_two_live_records_are_ambiguous(self):
+        self.write_record(8, "200")
+        with mock.patch.object(omp, "process_info", side_effect=self.lookup({7: "100", 8: "200"})):
+            with self.assertRaisesRegex(ValueError, "ambiguous; nothing submitted"):
+                omp.endpoint_record("session-7", self.root)
+
+    def test_prune_removes_only_dead_records_and_their_secrets(self):
+        dead, dead_secret = self.write_record(8, "old", "other")
+        reused, reused_secret = self.write_record(9, "original", "third")
+        outside = self.root / "outside.json"
+        outside.write_text("{}", encoding="utf-8")
+        forged, _ = self.write_record(10, "old", "forged")
+        record = json.loads(forged.read_text(encoding="utf-8"))
+        record["secret_file"] = str(outside)
+        forged.write_text(json.dumps(record), encoding="utf-8")
+        log_dead = self.directory / "11.error.log"
+        log_live = self.directory / "7.error.log"
+        for log in (log_dead, log_live):
+            log.write_text("2026-12-11T00:00:00Z Error: boom\n", encoding="utf-8")
+        partial_dead = self.directory / "12.json.12.031314e1ef6a.tmp"
+        partial_live = self.directory / "7.json.7.0a0b0c0d0e0f.tmp"
+        for partial in (partial_dead, partial_live):
+            partial.write_text("{", encoding="utf-8")
+        # 9 is alive but its PID now belongs to a different process.
+        starts = {7: "100", 9: "reused"}
+        with mock.patch.object(omp, "process_info", side_effect=self.lookup(starts)):
+            would = omp.prune_records(self.root, dry_run=True)
+            self.assertEqual({dead, reused, forged, log_dead, partial_dead}, set(would))
+            self.assertTrue(dead.exists())
+            self.assertEqual({7: "2026-12-11T00:00:00Z Error: boom"}, omp.endpoint_failures(self.root))
+            omp.prune_records(self.root)
+        self.assertTrue(partial_live.exists())  # a running process may still be mid-write
+        for path in (dead, dead_secret, reused, reused_secret, forged, log_dead, partial_dead):
+            self.assertFalse(path.exists(), path.name)
+        self.assertTrue((self.directory / "7.json").exists())
+        self.assertTrue(self.secret.exists())
+        self.assertTrue(log_live.exists())
+        self.assertTrue(outside.exists())  # a record cannot point deletion outside the registry
+
     def test_broken_connection_is_ambiguous(self):
         current = ProcessInfo(7, 1, "omp.exe", "100")
         with mock.patch.object(omp, "process_info", return_value=current), \
