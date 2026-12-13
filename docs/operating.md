@@ -10,7 +10,7 @@ For the guarantees and the retry rules, read [PROTOCOL.md](PROTOCOL.md). This pa
 | Ledger | `<root>/ledger.sqlite3` | mode 0600 on POSIX. The source of truth for messages and events |
 | Per-actor daemon files | `<root>/<key>.sock` (Unix socket, POSIX), `<key>.lock`, `<key>.log`; on Windows the control channel is an authenticated named pipe (recorded as `<key>.pipe`) with its key in `<key>.auth` | `key` is the first 24 hex characters of SHA-256(actor) |
 | OMP registry | `<root>/omp/sessions/` | Public session metadata and separate private endpoint secrets |
-| Claude callback sockets | `$CHM_SOCKET_DIR`, else `/tmp/cc-socks-<uid>`; on Windows a `\\.\pipe\LOCAL\cc-msg-<32 hex>` pipe plus a private `~/.claude/sessions/<pid>.<sha256>.key` file | The Windows pipe name and key file follow Claude Code's own layout (verified against 2.1.336) |
+| Claude callback sockets | `$CHM_SOCKET_DIR`, else `/tmp/cc-socks-<uid>`; on Windows a `\\.\pipe\LOCAL\cc-msg-<32 hex>` pipe plus a private `~/.claude/sessions/<pid>.<sha256>.key` file | The Windows pipe name and key file follow Claude Code's own layout (verified against 2.1.336 and 2.1.346) |
 
 The CLI sets umask 077 on entry. There is no config file.
 
@@ -69,7 +69,7 @@ Global options go before the verb: `--namespace`, `--cli`, `--fallback`, `--code
 | Check | Fails when |
 |---|---|
 | `python` | older than 3.9 |
-| `claude`, `codex` | Codex: older than 0.167.0 (a newer version passes with a note to re-check). Claude on POSIX: older than 2.1.325 (a newer version passes with a note to re-check). Claude on Windows: older than 2.1.336 fails and any different version warns, because the named-pipe protocol was verified against that version. Missing, unparseable or timed-out is a warning |
+| `claude`, `codex` | Codex: older than 0.167.0 (a newer version passes with a note to re-check). Claude on POSIX: older than 2.1.325 (a newer version passes with a note to re-check). Claude on Windows: older than 2.1.336 fails and any version other than 2.1.346 warns, because the named-pipe protocol was verified live on 2.1.336 and 2.1.346. Missing, unparseable or timed-out is a warning |
 | `state_dir` | exists but is not a writable directory, or cannot be created |
 | `daemon` | never fails; reports whether a daemon runs and whether its protocol is outdated |
 | `omp_registry` | never fails. Warns about records in `<root>/omp/sessions/` whose process exited or whose PID was reused (`--prune` deletes them, their secrets, and failure logs or partial `.tmp` writes from exited processes), and about running OMP sessions whose extension logged an endpoint failure in `<pid>.error.log` |

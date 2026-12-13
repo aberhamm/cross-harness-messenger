@@ -27,7 +27,10 @@ from ._platform import IS_WINDOWS
 
 PYTHON_MIN = (3, 9)
 CLAUDE_BASELINE = (2, 1, 325)
-CLAUDE_WINDOWS_VERIFIED = (2, 1, 336)
+# Windows named-pipe protocol: the oldest build verified live fails below it; the
+# newest build verified live is the only version that passes without a warning.
+CLAUDE_WINDOWS_MINIMUM = (2, 1, 336)
+CLAUDE_WINDOWS_VERIFIED = (2, 1, 346)
 CODEX_BASELINE = (0, 167, 0)
 DEFAULT_TIMEOUT = 5.0
 
@@ -94,13 +97,17 @@ def check_tool(name: str, baseline: Tuple[int, int, int], override: Optional[str
 
 
 def check_claude(timeout: float) -> Dict[str, Any]:
-    baseline = CLAUDE_WINDOWS_VERIFIED if IS_WINDOWS else CLAUDE_BASELINE
+    baseline = CLAUDE_WINDOWS_MINIMUM if IS_WINDOWS else CLAUDE_BASELINE
     item = check_tool("claude", baseline, os.environ.get("CHM_CLAUDE_BIN") or None, timeout)
-    if IS_WINDOWS and item.get("version") and item["version"] != _fmt(baseline):
+    verified = _fmt(CLAUDE_WINDOWS_VERIFIED)
+    if IS_WINDOWS and item["status"] == "ok" and item.get("version") and item["version"] != verified:
         item["status"] = "warn"
         item["summary"] = (f"claude {item['version']} differs from Windows transport's verified version "
-                           f"{_fmt(baseline)}; re-verify the named-pipe wire protocol")
-        item["verified_version"] = _fmt(baseline)
+                           f"{verified}; re-verify the named-pipe wire protocol")
+        item["verified_version"] = verified
+    elif IS_WINDOWS and item.get("version") == verified:
+        item["summary"] = f"claude {verified} matches Windows transport's verified version"
+        item["verified_version"] = verified
     return item
 
 

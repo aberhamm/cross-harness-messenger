@@ -102,7 +102,17 @@ class PortableCommandTests(unittest.TestCase):
             report = doctor.run_checks(timeout=5)
         platform = [c for c in report["checks"] if c["id"] == "platform"]
         self.assertEqual("ok", platform[0]["status"])
-        self.assertEqual("2.1.336", platform[0]["verified_version"])
+        self.assertEqual("2.1.346", platform[0]["verified_version"])
+
+    def test_windows_claude_version_tiers(self):
+        # Below the oldest verified build fails; verified-range builds other than the
+        # newest verified one warn; the newest verified build passes.
+        cases = {(2, 1, 335): "fail", (2, 1, 341): "warn", (2, 1, 346): "ok", (2, 1, 350): "warn"}
+        for version, expected in cases.items():
+            with self.subTest(version=version), mock.patch.object(doctor, "IS_WINDOWS", True), \
+                    mock.patch.object(doctor.shutil, "which", return_value="claude.exe"), \
+                    mock.patch.object(doctor, "_probe_version", return_value=(version, "")):
+                self.assertEqual(expected, doctor.check_claude(timeout=1)["status"])
 
 
 class StatePathTests(unittest.TestCase):

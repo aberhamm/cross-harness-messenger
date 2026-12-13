@@ -73,7 +73,7 @@ After installing, run `chm doctor`. It checks Python, the `claude` and `codex` b
 
 - **Works natively:** sending to `claude:` and `omp:` recipients, Claude replies and status frames, bridge control, `chm sessions`, `chm doctor`.
 - **Not supported on Windows:** Codex, either sending to or receiving from `codex:` actors. The Codex transport is POSIX-only; use macOS, Linux or WSL for the Codex side.
-- Claude's Windows wire protocol is undocumented and pinned to the build the author verified live, Claude Code 2.1.336. On Windows, `chm doctor` fails an older Claude version and warns on any other version.
+- Claude's Windows wire protocol is undocumented and pinned to the builds the author verified live, Claude Code 2.1.336 and 2.1.346. On Windows, `chm doctor` fails a Claude version older than 2.1.336 and warns on any version other than 2.1.346.
 - WSL cannot reach native Windows sessions; run chm with native Windows Python.
 - State lives in `%LOCALAPPDATA%\chm` (override with `CHM_STATE_DIR`).
 
@@ -222,7 +222,7 @@ Claude discovery merges `claude agents --json --all` with its PID registry and v
 | A send fails with `OMP extension endpoint is ambiguous; nothing submitted` | Two live processes claim the same session | Close the duplicate session. Dead leftover records never cause this |
 | `chm doctor` warns `OMP extension file(s) belong to processes that have exited` | Exited sessions leave their records, secrets, error logs and partial writes in `<state>/omp/sessions/` | `chm doctor --prune` deletes them. It uses the same process identity test as delivery, so a reused PID still counts as exited, and it never deletes anything outside the registry |
 | A message to Claude stays `held` | Claude's `crossSessionInbound` setting requires approval | Approve it in the Claude session, or change the setting |
-| `chm doctor` warns or fails about the Claude version | On Windows the protocol is pinned to Claude Code 2.1.336: an older version fails and any different version warns. On macOS and Linux the baseline is 2.1.325 and newer versions pass with a note | Re-verify before relying on delivery |
+| `chm doctor` warns or fails about the Claude version | On Windows the protocol was verified live on Claude Code 2.1.336 and 2.1.346: a version older than 2.1.336 fails and any version other than 2.1.346 warns. On macOS and Linux the baseline is 2.1.325 and newer versions pass with a note | Re-verify before relying on delivery |
 | Nothing reaches a Windows session from WSL | WSL cannot reach native Windows pipes | Run chm with native Windows Python |
 
 "Nothing submitted" means no part of the message was delivered. Fix the cause and send again with a new id: reusing the failed message's `--id` returns the existing `failed` record and delivers nothing.
@@ -335,7 +335,7 @@ PASS: crash, restart, retry: 1 delivery, 0 duplicates.
 - Local machine only.
 - OMP requires the chm extension (shipped in the package; install it with `chm omp install`), verified against OMP 19.0.0. Existing sessions pick it up only after restart.
 - **Linux:** process identity uses procps `ps`; Linux transport has CI coverage but limited live verification.
-- **Windows:** Claude's authenticated named-pipe protocol is verified against Claude Code 2.1.336 only; upgrades require re-verification. No ordinary accepted message emits a positive `delivered` receipt.
+- **Windows:** Claude's authenticated named-pipe protocol is verified against Claude Code 2.1.336 and 2.1.346 only; upgrades require re-verification. No ordinary accepted message emits a positive `delivered` receipt.
 - The Claude transport relies on an undocumented, version-pinned socket/named-pipe protocol. See `chm doctor` and [docs/findings/](docs/findings/).
 - Python 3.9 is the floor.
 - Messages are limited to 512 KiB of UTF-8 text; a native frame to Claude is limited to 1 MiB.

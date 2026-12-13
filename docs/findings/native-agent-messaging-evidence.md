@@ -115,7 +115,7 @@ than treating this evidence baseline as an evergreen test total.
 
 Platform support in the current code: Claude messaging works natively on Windows
 (`transports/_claude_windows.py`, named pipes of the form `\\.\pipe\LOCAL\cc-msg-...`), verified against
-Claude Code 2.1.336 (see the Windows section of the
+Claude Code 2.1.336 and re-verified on 2.1.346 (see the Windows section of the
 [Claude reference](native-agent-messaging-claude.md)). It also runs on POSIX, with
 peer verification through the OS. The Codex App Server connection is POSIX-only
 (macOS, Linux or WSL; `_platform.py`), so Codex endpoints are not supported on native
