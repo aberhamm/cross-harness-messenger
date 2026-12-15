@@ -312,7 +312,8 @@ class ClaudeEndpoint:
                 raise ProtocolError('Own process identity is unavailable')
             if IS_WINDOWS:
                 from . import _claude_windows as win
-                self._sweep_stale_keys(directory)
+                # Never sweep other `<pid>.*.key` files here: they belong to Claude
+                # Code, and a failed process lookup is not proof their owner exited.
                 self._server = win.create_pipe(self.socket_path)
                 self._publish(directory / key_filename(self.pid, self.socket_path),
                               {'peerToken': self._token, 'procStartFt': start,
@@ -348,16 +349,6 @@ class ClaudeEndpoint:
             if record.get('pid_domain'):
                 return record['pid_domain']
         return 'windows'
-
-    @staticmethod
-    def _sweep_stale_keys(directory):
-        for path in directory.glob('[1-9]*.*.key'):
-            match = re.match(r'([1-9][0-9]*)\.', path.name)
-            if match and process_start(int(match.group(1))) is None:
-                try:
-                    path.unlink()
-                except OSError:
-                    pass
 
     def close(self):
         self._stop.set()
