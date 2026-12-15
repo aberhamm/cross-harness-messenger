@@ -5,6 +5,8 @@ these tests replace the private _claude_windows module with a fake so the
 endpoint's own logic (what it deletes, how it services connections) is checked
 everywhere.
 """
+import ctypes
+import importlib.util
 import json
 import os
 from pathlib import Path
@@ -154,6 +156,147 @@ class SimulatedWindowsEndpointTests(unittest.TestCase):
             self.close_endpoint()
         self.assertTrue(foreign.exists())
 
+    def test_stalled_client_blocks_neither_other_senders_nor_shutdown(self):
+        # Regression: reads had no time limit and there was one pipe instance,
+        # so a client that connected and sent nothing held the inbox forever
+        # and close() failed with CleanupError.
+        self.starts[4242] = "peer-start"
+        (self.sessions / "4242.json").write_text(json.dumps({
+            "pid": 4242, "sessionId": "peer-session", "procStart": "peer-start",
+            "messagingSocketPath": PEER_PIPE, "peerProtocol": 1}), encoding="utf-8")
+        self.endpoint.open()
+        auth = {"type": "auth", "token": self.endpoint._token}
+        frame = {"msgV": 1, "msg_id": "after-stall", "type": "user", "from": claude._address(PEER_PIPE),
+                 "message": {"role": "user", "content": "hello"}, "session_id": self.endpoint.session_id}
+        self.win.clients.put(FakeClient(4243, stalled=True))
+        self.win.clients.put(FakeClient(4242, [(json.dumps(auth) + "\n" + json.dumps(frame) + "\n").encode()]))
+        try:
+            received, _sender = self.received.get(timeout=6)
+            self.assertEqual("after-stall", received["msg_id"])
+            self.assertIn("TimeoutError", self.endpoint.errors)
+            # The next instance exists before the stalled connection is read,
+            # so another sender can connect while it is being serviced.
+            events = self.win.events
+            self.assertLess(events.index(("create", 2)), events.index(("read", 1)))
+        finally:
+            elapsed = self.close_endpoint()
+        self.assertLess(elapsed, 2)
+        self.assertEqual([], self.endpoint.owned_resources)
+
+
+
+def load_claude_windows(kernel32):
+    """Load a private copy of _claude_windows whose kernel32 is *kernel32* (on any OS)."""
+    path = SRC / "cross_harness_messenger" / "transports" / "_claude_windows.py"
+    spec = importlib.util.spec_from_file_location("chm_simulated_claude_windows", path)
+    module = importlib.util.module_from_spec(spec)
+    with mock.patch.object(ctypes, "WinDLL", create=True,
+                           side_effect=lambda name, **kwargs: kernel32 if name == "kernel32" else mock.MagicMock()):
+        spec.loader.exec_module(module)
+    return module
+
+
+class FakeKernel32:
+    """Overlapped I/O on one pipe handle: chosen operations never complete until cancelled."""
+
+    ERROR_IO_PENDING, ERROR_OPERATION_ABORTED = 997, 995
+
+    def __init__(self, stalled=(), reply=b""):
+        self.stalled, self.reply = set(stalled), reply
+        self.last_error = 0
+        self.cancelled, self.settled, self.closed_events, self.waits = [], [], [], []
+        self.pending = None
+        self.dll = mock.MagicMock()
+        for name in ("CreateEventW", "WaitForSingleObject", "CancelIoEx", "GetOverlappedResult",
+                     "WriteFile", "ReadFile", "ConnectNamedPipe", "CloseHandle", "CreateFileW"):
+            getattr(self.dll, name).side_effect = getattr(self, name)
+
+    def get_last_error(self):
+        return self.last_error
+
+    def CreateEventW(self, *args):
+        return 41
+
+    def CreateFileW(self, *args):
+        self.open_flags = args[5]
+        return 300
+
+    def CloseHandle(self, handle):
+        if handle == 41:
+            self.closed_events.append(handle)
+        return True
+
+    def _start(self, name, count):
+        self.pending = (name, count)
+        self.last_error = self.ERROR_IO_PENDING
+        return False
+
+    def WriteFile(self, handle, data, size, written, overlapped):
+        return self._start("WriteFile", size)
+
+    def ReadFile(self, handle, buffer, size, read, overlapped):
+        if self.reply and "ReadFile" not in self.stalled:
+            ctypes.memmove(buffer, self.reply, len(self.reply))
+        return self._start("ReadFile", len(self.reply))
+
+    def ConnectNamedPipe(self, handle, overlapped):
+        return self._start("ConnectNamedPipe", 0)
+
+    def WaitForSingleObject(self, event, milliseconds):
+        self.waits.append(milliseconds)
+        if self.pending[0] in self.stalled:
+            time.sleep(milliseconds / 1000)
+            return 0x102  # WAIT_TIMEOUT
+        return 0  # WAIT_OBJECT_0
+
+    def CancelIoEx(self, handle, overlapped):
+        self.cancelled.append(self.pending[0] if overlapped is not None else "all")
+        return True
+
+    def GetOverlappedResult(self, handle, overlapped, count, wait):
+        self.settled.append((self.pending[0], bool(wait)))
+        if self.cancelled and self.cancelled[-1] == self.pending[0]:
+            self.last_error = self.ERROR_OPERATION_ABORTED
+            return False
+        count._obj.value = self.pending[1]
+        return True
+
+
+class SimulatedPipeIoTests(unittest.TestCase):
+    """The overlapped helpers in _claude_windows, against a scripted kernel32."""
+
+    def load(self, kernel):
+        patch = mock.patch.object(ctypes, "get_last_error", kernel.get_last_error, create=True)
+        patch.start()
+        self.addCleanup(patch.stop)
+        return load_claude_windows(kernel.dll)
+
+    def test_stalled_read_is_cancelled_at_its_time_limit(self):
+        kernel = FakeKernel32(stalled={"ReadFile"})
+        win = self.load(kernel)
+        started = time.monotonic()
+        with self.assertRaises(TimeoutError):
+            win.read_chunk(300, timeout=0.3)
+        self.assertLess(time.monotonic() - started, 1.5)
+        self.assertEqual(["ReadFile"], kernel.cancelled)
+        self.assertEqual([("ReadFile", True)], kernel.settled)  # waited for the cancel to land
+        self.assertEqual([41], kernel.closed_events)
+
+    def test_waiting_connect_returns_false_once_stopped(self):
+        kernel = FakeKernel32(stalled={"ConnectNamedPipe"})
+        win = self.load(kernel)
+        stop = threading.Event()
+        threading.Timer(0.2, stop.set).start()
+        started = time.monotonic()
+        self.assertFalse(win.connect_pipe(200, stop=stop))
+        self.assertLess(time.monotonic() - started, 1.5)
+        self.assertEqual(["ConnectNamedPipe"], kernel.cancelled)
+
+    def test_completed_read_returns_its_bytes(self):
+        kernel = FakeKernel32(reply=b"hello\n")
+        win = self.load(kernel)
+        self.assertEqual(b"hello\n", win.read_chunk(300, timeout=1))
+        self.assertEqual([], kernel.cancelled)
 
 
 if __name__ == "__main__":

@@ -352,22 +352,9 @@ class ClaudeEndpoint:
 
     def close(self):
         self._stop.set()
-        if IS_WINDOWS:
-            from . import _claude_windows as win
-            # A blocking ConnectNamedPipe is not reliably interrupted by closing
-            # its handle from another thread. A local connection wakes it first.
-            wake = None
-            if self._server is not None:
-                try:
-                    wake = win.open_pipe(self.socket_path)
-                except OSError:
-                    pass
-            if wake is not None:
-                try:
-                    win.close(wake)
-                except OSError:
-                    pass
-        else:
+        # On Windows the inbox thread's overlapped connects and reads poll _stop;
+        # it cancels them and closes its own pipe handles.
+        if not IS_WINDOWS:
             for connection in (self._connection, self._server):
                 if connection is not None:
                     try:
@@ -442,39 +429,62 @@ class ClaudeEndpoint:
 
     def _serve_windows(self):
         from . import _claude_windows as win
-        first = True
-        while not self._stop.is_set():
-            connection = self._server if first else None
-            first = False
+
+        def release(handle, connected):
             try:
-                if connection is None:
-                    connection = win.create_pipe(self.socket_path, first=False)
-                self._server = connection
-                win.connect_pipe(connection)
-                self._connection = connection
-                pid = win.client_pid(connection)
-                self._receive_windows(connection, pid)
-            except (OSError, ValueError, TypeError) as exc:
-                if not self._stop.is_set():
+                if connected:
+                    win.disconnect(handle)
+            except OSError:
+                pass
+            try:
+                win.close(handle)
+            except OSError:
+                pass
+
+        listening = self._server
+        try:
+            while not self._stop.is_set():
+                try:
+                    if listening is None:
+                        listening = self._server = win.create_pipe(self.socket_path, first=False)
+                    if not win.connect_pipe(listening, stop=self._stop):
+                        break
+                except (OSError, ValueError, TypeError) as exc:
+                    if not self._stop.is_set():
+                        self._error(exc)
+                    if listening is not None:
+                        release(listening, False)
+                        listening = None
+                    self._stop.wait(0.05)
+                    continue
+                connection, listening = listening, None
+                # Put the next instance up before servicing this client, so a
+                # client that connects and stalls cannot hold the only instance.
+                try:
+                    listening = self._server = win.create_pipe(self.socket_path, first=False)
+                except OSError as exc:
                     self._error(exc)
-            except Exception as exc:
-                self._error(exc)
-            finally:
-                self._connection = None
-                if connection is not None:
-                    try:
-                        win.disconnect(connection)
-                    except OSError:
-                        pass
-                    try:
-                        win.close(connection)
-                    except OSError:
-                        pass
-                self._server = None
+                self._connection = connection
+                try:
+                    pid = win.client_pid(connection)
+                    self._receive_windows(connection, pid)
+                except (OSError, ValueError, TypeError) as exc:
+                    if not self._stop.is_set():
+                        self._error(exc)
+                except Exception as exc:
+                    self._error(exc)
+                finally:
+                    self._connection = None
+                    release(connection, True)
+        finally:
+            if listening is not None:
+                release(listening, False)
 
     def _receive_windows(self, connection, pid):
         from . import _claude_windows as win
-        self._receive_stream(lambda: win.read_chunk(connection), pid, None)
+        self._receive_stream(
+            lambda deadline: win.read_chunk(connection, timeout=max(0.0, deadline - time.monotonic()),
+                                            stop=self._stop), pid, None)
 
     def _receive_stream(self, read_chunk, pid, uid):
         buffer, authenticated, count, total = bytearray(), False, 0, 0
@@ -499,7 +509,7 @@ class ClaudeEndpoint:
         while not self._stop.is_set():
             if time.monotonic() >= deadline:
                 raise TimeoutError('Native connection deadline exceeded')
-            data = read_chunk()
+            data = read_chunk(deadline)
             if not data:
                 if buffer:
                     consume(bytes(buffer))
@@ -513,7 +523,7 @@ class ClaudeEndpoint:
                 buffer = bytearray(rest)
                 consume(bytes(line))
     def _receive(self, connection, pid, uid):
-        self._receive_stream(lambda: connection.recv(65536), pid, uid)
+        self._receive_stream(lambda deadline: connection.recv(65536), pid, uid)
 
     def send(self, target, text, *, msg_id=None):
         if not isinstance(text, str) or not text.strip():

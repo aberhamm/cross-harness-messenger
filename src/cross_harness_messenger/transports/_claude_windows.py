@@ -5,10 +5,18 @@ import ctypes
 from ctypes import wintypes
 import os
 import re
+import time
 
 ERROR_PIPE_CONNECTED = 535
 ERROR_BROKEN_PIPE = 109
 ERROR_NO_DATA = 232
+ERROR_MORE_DATA = 234
+ERROR_OPERATION_ABORTED = 995
+ERROR_IO_PENDING = 997
+WAIT_OBJECT_0 = 0
+WAIT_TIMEOUT = 0x102
+FILE_FLAG_OVERLAPPED = 0x40000000
+POLL_SECONDS = 0.2
 INVALID_HANDLE_VALUE = ctypes.c_void_p(-1).value
 GENERIC_READ = 0x80000000
 GENERIC_WRITE = 0x40000000
@@ -44,6 +52,10 @@ class ACL_SIZE_INFORMATION(ctypes.Structure):
     _fields_ = [("AceCount", wintypes.DWORD), ("AclBytesInUse", wintypes.DWORD),
                 ("AclBytesFree", wintypes.DWORD)]
 
+class OVERLAPPED(ctypes.Structure):
+    _fields_ = [("Internal", ctypes.c_void_p), ("InternalHigh", ctypes.c_void_p),
+                ("Offset", wintypes.DWORD), ("OffsetHigh", wintypes.DWORD), ("hEvent", wintypes.HANDLE)]
+
 class ACE_HEADER(ctypes.Structure):
     _fields_ = [("AceType", ctypes.c_ubyte), ("AceFlags", ctypes.c_ubyte), ("AceSize", wintypes.WORD)]
 
@@ -61,6 +73,15 @@ advapi32.OpenProcessToken.argtypes = [wintypes.HANDLE, wintypes.DWORD, ctypes.PO
 advapi32.GetTokenInformation.argtypes = [wintypes.HANDLE, ctypes.c_int, ctypes.c_void_p, wintypes.DWORD,
                                          ctypes.POINTER(wintypes.DWORD)]
 kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+kernel32.CreateEventW.argtypes = [wintypes.LPVOID, wintypes.BOOL, wintypes.BOOL, wintypes.LPCWSTR]
+kernel32.CreateEventW.restype = wintypes.HANDLE
+kernel32.WaitForSingleObject.argtypes = [wintypes.HANDLE, wintypes.DWORD]
+kernel32.WaitForSingleObject.restype = wintypes.DWORD
+kernel32.CancelIoEx.argtypes = [wintypes.HANDLE, ctypes.POINTER(OVERLAPPED)]
+kernel32.CancelIoEx.restype = wintypes.BOOL
+kernel32.GetOverlappedResult.argtypes = [wintypes.HANDLE, ctypes.POINTER(OVERLAPPED),
+                                         ctypes.POINTER(wintypes.DWORD), wintypes.BOOL]
+kernel32.GetOverlappedResult.restype = wintypes.BOOL
 
 
 def pipe_path(value):
@@ -90,10 +111,70 @@ def _security():
     return descriptor, attrs
 
 
+def _overlapped(handle, label, start, timeout=None, stop=None, partial_ok=()):
+    """Run one overlapped operation on *handle* and return the bytes it transferred.
+
+    *start* issues the call with a pointer to the OVERLAPPED. The wait is cut
+    off after *timeout* seconds (None: no limit) or once *stop* is set; the
+    operation is then cancelled and settled before TimeoutError is raised, so
+    the kernel never writes into freed buffers. An operation that completes
+    while it is being cancelled counts as done.
+    """
+    event = kernel32.CreateEventW(None, True, False, None)
+    if not event:
+        _error("CreateEventW")
+    try:
+        overlapped = OVERLAPPED()
+        overlapped.hEvent = event
+        pointer = ctypes.pointer(overlapped)
+        if not start(pointer):
+            error = ctypes.get_last_error()
+            if error == ERROR_PIPE_CONNECTED:
+                return 0
+            if error != ERROR_IO_PENDING and error not in partial_ok:
+                raise OSError(error, label)
+        deadline = None if timeout is None else time.monotonic() + max(0.0, timeout)
+        while True:
+            remaining = POLL_SECONDS if deadline is None else min(POLL_SECONDS, deadline - time.monotonic())
+            waited = kernel32.WaitForSingleObject(event, max(0, int(remaining * 1000)))
+            if waited == WAIT_OBJECT_0:
+                break
+            if waited != WAIT_TIMEOUT:
+                error = ctypes.get_last_error()
+                kernel32.CancelIoEx(handle, pointer)
+                _settle(handle, pointer)
+                raise OSError(error, f"{label}: WaitForSingleObject")
+            expired = deadline is not None and time.monotonic() >= deadline
+            if expired or (stop is not None and stop.is_set()):
+                kernel32.CancelIoEx(handle, pointer)
+                done, count, error = _settle(handle, pointer)
+                if done or error in partial_ok:
+                    return count
+                if error == ERROR_OPERATION_ABORTED:
+                    raise TimeoutError(f"{label} timed out" if expired else f"{label} cancelled")
+                raise OSError(error, label)
+        done, count, error = _settle(handle, pointer)
+        if done or error in partial_ok:
+            return count
+        raise OSError(error, label)
+    finally:
+        kernel32.CloseHandle(event)
+
+
+def _settle(handle, pointer):
+    """Wait for an issued (possibly cancelled) operation to finish: (succeeded, bytes, error)."""
+    count = wintypes.DWORD()
+    if kernel32.GetOverlappedResult(handle, pointer, ctypes.byref(count), True):
+        return True, count.value, 0
+    return False, count.value, ctypes.get_last_error()
+
+
 def create_pipe(path, first=True):
+    """Create one listening instance; overlapped, so connects and reads can be bounded."""
     descriptor, attrs = _security()
     try:
-        flags = PIPE_ACCESS_DUPLEX | (FILE_FLAG_FIRST_PIPE_INSTANCE if first else 0)
+        flags = (PIPE_ACCESS_DUPLEX | FILE_FLAG_OVERLAPPED
+                 | (FILE_FLAG_FIRST_PIPE_INSTANCE if first else 0))
         handle = kernel32.CreateNamedPipeW(
             pipe_path(path), flags,
             PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS,
@@ -105,12 +186,14 @@ def create_pipe(path, first=True):
         kernel32.LocalFree(descriptor)
 
 
-def connect_pipe(handle):
-    if kernel32.ConnectNamedPipe(handle, None):
-        return
-    error = ctypes.get_last_error()
-    if error != ERROR_PIPE_CONNECTED:
-        raise OSError(error, "ConnectNamedPipe")
+def connect_pipe(handle, stop=None):
+    """Wait for a client on a listening instance. False when *stop* was set first."""
+    try:
+        _overlapped(handle, "ConnectNamedPipe", lambda pointer: kernel32.ConnectNamedPipe(handle, pointer),
+                    stop=stop)
+    except TimeoutError:
+        return False
+    return True
 
 
 def open_pipe(path):
@@ -162,15 +245,22 @@ def flush(handle):
         _error("FlushFileBuffers")
 
 
-def read_chunk(handle, size=65536):
+def read_chunk(handle, size=65536, timeout=None, stop=None):
+    """Read what is available from an overlapped pipe handle: b"" at end of stream.
+
+    TimeoutError when nothing arrives within *timeout* seconds or *stop* is set.
+    """
     buffer = ctypes.create_string_buffer(size)
-    read = wintypes.DWORD()
-    if not kernel32.ReadFile(handle, buffer, size, ctypes.byref(read), None):
-        error = ctypes.get_last_error()
-        if error in (ERROR_BROKEN_PIPE, ERROR_NO_DATA):
+    try:
+        count = _overlapped(handle, "ReadFile", lambda pointer: kernel32.ReadFile(handle, buffer, size, None, pointer),
+                            timeout=timeout, stop=stop, partial_ok=(ERROR_MORE_DATA,))
+    except OSError as exc:
+        if isinstance(exc, TimeoutError):
+            raise
+        if exc.errno in (ERROR_BROKEN_PIPE, ERROR_NO_DATA):
             return b""
-        raise OSError(error, "ReadFile")
-    return buffer.raw[:read.value]
+        raise
+    return buffer.raw[:count]
 
 
 def publish_private(path, data):
