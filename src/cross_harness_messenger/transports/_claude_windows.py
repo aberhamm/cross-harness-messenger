@@ -5,6 +5,7 @@ import ctypes
 from ctypes import wintypes
 import os
 import re
+import threading
 import time
 
 ERROR_PIPE_CONNECTED = 535
@@ -15,6 +16,7 @@ ERROR_OPERATION_ABORTED = 995
 ERROR_IO_PENDING = 997
 WAIT_OBJECT_0 = 0
 WAIT_TIMEOUT = 0x102
+THREAD_TERMINATE = 0x0001
 FILE_FLAG_OVERLAPPED = 0x40000000
 POLL_SECONDS = 0.2
 INVALID_HANDLE_VALUE = ctypes.c_void_p(-1).value
@@ -82,6 +84,10 @@ kernel32.CancelIoEx.restype = wintypes.BOOL
 kernel32.GetOverlappedResult.argtypes = [wintypes.HANDLE, ctypes.POINTER(OVERLAPPED),
                                          ctypes.POINTER(wintypes.DWORD), wintypes.BOOL]
 kernel32.GetOverlappedResult.restype = wintypes.BOOL
+kernel32.OpenThread.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+kernel32.OpenThread.restype = wintypes.HANDLE
+kernel32.CancelSynchronousIo.argtypes = [wintypes.HANDLE]
+kernel32.CancelSynchronousIo.restype = wintypes.BOOL
 
 
 def pipe_path(value):
@@ -197,8 +203,10 @@ def connect_pipe(handle, stop=None):
 
 
 def open_pipe(path):
+    """Open a client handle; overlapped, like every pipe handle here, so I/O can be bounded."""
+    flags = SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION | FILE_FLAG_OVERLAPPED
     handle = kernel32.CreateFileW(pipe_path(path), GENERIC_READ | GENERIC_WRITE, 0, None,
-                                  OPEN_EXISTING, SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION, None)
+                                  OPEN_EXISTING, flags, None)
     if handle == INVALID_HANDLE_VALUE:
         _error("CreateFileW")
     return handle
@@ -228,7 +236,26 @@ def client_pid(handle):
     return pid.value
 
 
-def write_all(handle, data):
+def _remaining(deadline):
+    return None if deadline is None else max(0.0, deadline - time.monotonic())
+
+
+def write_all(handle, data, timeout=None):
+    """Write every byte to an overlapped pipe handle; TimeoutError after *timeout* seconds in all."""
+    deadline = None if timeout is None else time.monotonic() + timeout
+    view = memoryview(data)
+    while view:
+        chunk = view[:65536].tobytes()
+        count = _overlapped(handle, "WriteFile",
+                            lambda pointer: kernel32.WriteFile(handle, chunk, len(chunk), None, pointer),
+                            timeout=_remaining(deadline))
+        if not count:
+            raise OSError("WriteFile made no progress")
+        view = view[count:]
+
+
+def _write_file(handle, data):
+    """Synchronous write for an ordinary (non-overlapped) file handle."""
     view = memoryview(data)
     while view:
         written = wintypes.DWORD()
@@ -240,9 +267,37 @@ def write_all(handle, data):
         view = view[written.value:]
 
 
-def flush(handle):
-    if not kernel32.FlushFileBuffers(handle):
-        _error("FlushFileBuffers")
+def flush(handle, timeout=None):
+    """Wait until the reader has taken everything written; with *timeout*, give up after it.
+
+    FlushFileBuffers has no overlapped form, so a bounded flush runs on a helper
+    thread and is cancelled (CancelSynchronousIo, then CancelIoEx) at the limit.
+    The caller closes the handle afterwards, which ends any flush still pending.
+    """
+    if timeout is None:
+        if not kernel32.FlushFileBuffers(handle):
+            _error("FlushFileBuffers")
+        return
+    outcome = {}
+
+    def run():
+        outcome["error"] = 0 if kernel32.FlushFileBuffers(handle) else ctypes.get_last_error()
+
+    worker = threading.Thread(target=run, name="chm-pipe-flush", daemon=True)
+    worker.start()
+    worker.join(max(0.0, timeout))
+    if worker.is_alive():
+        thread = kernel32.OpenThread(THREAD_TERMINATE, False, worker.native_id)
+        if thread:
+            try:
+                kernel32.CancelSynchronousIo(thread)
+            finally:
+                kernel32.CloseHandle(thread)
+        kernel32.CancelIoEx(handle, None)
+        worker.join(0.5)
+        raise TimeoutError("FlushFileBuffers timed out")
+    if outcome.get("error"):
+        raise OSError(outcome["error"], "FlushFileBuffers")
 
 
 def read_chunk(handle, size=65536, timeout=None, stop=None):
@@ -271,7 +326,7 @@ def publish_private(path, data):
         if handle == INVALID_HANDLE_VALUE:
             _error("CreateFileW private file")
         try:
-            write_all(handle, data)
+            _write_file(handle, data)
             kernel32.FlushFileBuffers(handle)
         finally:
             close(handle)

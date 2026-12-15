@@ -13,6 +13,7 @@ from .._platform import ALIVE, DEAD, find_process, process_liveness
 
 _MAX_RECORD = 64 * 1024
 _MAX_REPLY = 1024 * 1024
+_EXCHANGE_TIMEOUT = 10  # seconds for one request and its reply, on every platform
 # The extension estimates its start as now - process.uptime(). Bun's uptime
 # clock starts when the runtime initializes, after the OS has created the
 # process, so the estimate lands late by the executable's load time (seen at
@@ -230,30 +231,28 @@ def endpoint_failures(root: Optional[Path] = None) -> Dict[int, str]:
 def _exchange_windows(endpoint: str, packet: bytes) -> bytes:
     import ctypes
     from ctypes import wintypes
+    import time
+
+    from . import _claude_windows as win
 
     kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
     create_file = kernel32.CreateFileW
     create_file.argtypes = [wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD, wintypes.LPVOID,
                             wintypes.DWORD, wintypes.DWORD, wintypes.HANDLE]
     create_file.restype = wintypes.HANDLE
-    handle = create_file(endpoint, 0xC0000000, 0, None, 3, 0, None)
+    # Overlapped, so the write and the reply wait are bounded like the POSIX socket.
+    handle = create_file(endpoint, 0xC0000000, 0, None, 3, win.FILE_FLAG_OVERLAPPED, None)
     if handle == wintypes.HANDLE(-1).value:
         raise OSError(ctypes.get_last_error(), "could not open OMP named pipe")
+    deadline = time.monotonic() + _EXCHANGE_TIMEOUT
     try:
-        written = wintypes.DWORD()
-        if not kernel32.WriteFile(handle, packet, len(packet), ctypes.byref(written), None):
-            raise OSError(ctypes.get_last_error(), "could not write OMP named pipe")
+        win.write_all(handle, packet, timeout=_EXCHANGE_TIMEOUT)
         chunks = bytearray()
-        buffer = ctypes.create_string_buffer(65536)
         while b"\n" not in chunks:
-            count = wintypes.DWORD()
-            ok = kernel32.ReadFile(handle, buffer, len(buffer), ctypes.byref(count), None)
-            if count.value:
-                chunks.extend(buffer.raw[:count.value])
-            if not ok:
-                error = ctypes.get_last_error()
-                if error != 234:  # ERROR_MORE_DATA
-                    raise OSError(error, "could not read OMP named pipe")
+            block = win.read_chunk(handle, timeout=max(0.0, deadline - time.monotonic()))
+            if not block:
+                raise ValueError("incomplete OMP endpoint reply")
+            chunks.extend(block)
             if len(chunks) > _MAX_REPLY:
                 raise ValueError("OMP endpoint reply is too large")
         return bytes(chunks).split(b"\n", 1)[0]
@@ -265,7 +264,7 @@ def _exchange(endpoint: str, packet: bytes) -> bytes:
     if sys.platform == "win32":
         return _exchange_windows(endpoint, packet)
     with socket.socket(socket.AF_UNIX) as connection:
-        connection.settimeout(10)
+        connection.settimeout(_EXCHANGE_TIMEOUT)
         connection.connect(endpoint)
         connection.sendall(packet)
         chunks = bytearray()

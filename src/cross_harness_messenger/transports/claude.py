@@ -26,6 +26,7 @@ from .._platform import IS_WINDOWS, process_info
 
 MAX_FRAME = 1024 * 1024
 MAX_RECORD = 256 * 1024
+SEND_TIMEOUT = 5  # seconds for one native send, as the POSIX socket timeout
 _STATUSES = {'held', 'denied', 'expired', 'delivered', 'refused', 'dropped'}
 _CONTROLS = {'peer_message_status', 'notify_when_idle', 'peer_idle_notice'}
 
@@ -565,19 +566,20 @@ class ClaudeEndpoint:
                 raise ProtocolError('Native frame exceeds 1 MiB encoded limit')
             if IS_WINDOWS:
                 from . import _claude_windows as win
+                deadline = time.monotonic() + SEND_TIMEOUT
                 connection = win.open_pipe(live['socket_path'])
                 try:
                     pid = win.server_pid(connection)
                     if pid != live['pid'] or process_start(pid) != live['proc_start']:
                         raise ProtocolError('Connected endpoint identity differs from selected peer')
                     writing = True
-                    win.write_all(connection, packet)
-                    win.flush(connection)
+                    win.write_all(connection, packet, timeout=max(0.0, deadline - time.monotonic()))
+                    win.flush(connection, timeout=max(0.0, deadline - time.monotonic()))
                 finally:
                     win.close(connection)
             else:
                 with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as connection:
-                    connection.settimeout(5)
+                    connection.settimeout(SEND_TIMEOUT)
                     connection.connect(live['socket_path'])
                     pid, uid = peer_credentials(connection)
                     if (pid, uid) != (live['pid'], os.getuid()) or process_start(pid) != live['proc_start']:
