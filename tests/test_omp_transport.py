@@ -8,6 +8,7 @@ from unittest import mock
 import uuid
 
 from cross_harness_messenger import native_bridge as bridge
+from cross_harness_messenger import _platform
 from cross_harness_messenger._platform import ProcessInfo
 from cross_harness_messenger.transports import omp
 
@@ -35,7 +36,7 @@ class OmpTransportTests(unittest.TestCase):
 
     def deliver(self, reply):
         current = ProcessInfo(7, 1, "omp.exe", "100")
-        with mock.patch.object(omp, "process_info", return_value=current), \
+        with mock.patch.object(omp, "find_process", return_value=current), \
                 mock.patch.object(omp, "_exchange", return_value=json.dumps(reply).encode()):
             return omp.deliver("session-7", "synthetic body", "00000000-0000-4000-8000-000000000007", self.root)
 
@@ -49,7 +50,7 @@ class OmpTransportTests(unittest.TestCase):
         self.assertEqual(("failed", "authentication failed"), (result["status"], result["reason"]))
 
     def test_stale_process_refuses_before_exchange(self):
-        with mock.patch.object(omp, "process_info", return_value=ProcessInfo(7, 1, "omp.exe", "reused")), \
+        with mock.patch.object(omp, "find_process", return_value=ProcessInfo(7, 1, "omp.exe", "reused")), \
                 mock.patch.object(omp, "_exchange") as exchange:
             with self.assertRaisesRegex(ValueError, "stale; nothing submitted"):
                 omp.deliver("session-7", "body", "00000000-0000-4000-8000-000000000008", self.root)
@@ -88,12 +89,12 @@ class OmpTransportTests(unittest.TestCase):
 
     def test_leftover_record_does_not_block_live_session(self):
         self.write_record(8, "old")  # restarted: pid 8 no longer runs
-        with mock.patch.object(omp, "process_info", side_effect=self.lookup({7: "100"})):
+        with mock.patch.object(omp, "find_process", side_effect=self.lookup({7: "100"})):
             self.assertEqual(7, omp.endpoint_record("session-7", self.root)["pid"])
 
     def test_two_live_records_are_ambiguous(self):
         self.write_record(8, "200")
-        with mock.patch.object(omp, "process_info", side_effect=self.lookup({7: "100", 8: "200"})):
+        with mock.patch.object(omp, "find_process", side_effect=self.lookup({7: "100", 8: "200"})):
             with self.assertRaisesRegex(ValueError, "ambiguous; nothing submitted"):
                 omp.endpoint_record("session-7", self.root)
 
@@ -116,7 +117,7 @@ class OmpTransportTests(unittest.TestCase):
             partial.write_text("{", encoding="utf-8")
         # 9 is alive but its PID now belongs to a different process.
         starts = {7: "100", 9: "reused"}
-        with mock.patch.object(omp, "process_info", side_effect=self.lookup(starts)):
+        with mock.patch.object(omp, "find_process", side_effect=self.lookup(starts)):
             would = omp.prune_records(self.root, dry_run=True)
             self.assertEqual({dead, reused, forged, log_dead, partial_dead}, set(would))
             self.assertTrue(dead.exists())
@@ -130,9 +131,53 @@ class OmpTransportTests(unittest.TestCase):
         self.assertTrue(log_live.exists())
         self.assertTrue(outside.exists())  # a record cannot point deletion outside the registry
 
+    def test_prune_keeps_records_whose_process_cannot_be_checked(self):
+        # Regression: a failed lookup (ps over its time limit, a failed Windows
+        # process snapshot) or a process that refuses OpenProcess (start time
+        # unreadable) used to count as dead, so `doctor --prune` deleted the
+        # endpoint of a live OMP session.
+        failed, failed_secret = self.write_record(8, "800", "lookup-failed")
+        refused, refused_secret = self.write_record(9, "900", "refused")
+        dead, _ = self.write_record(10, "1000", "gone")
+        log_unknown = self.directory / "8.error.log"
+        log_unknown.write_text("boom\n", encoding="utf-8")
+        partial_unknown = self.directory / "8.json.8.0a0b0c0d0e0f.tmp"
+        partial_unknown.write_text("{", encoding="utf-8")
+
+        def lookup(pid):
+            if pid == 8:
+                raise _platform.ProcessLookupFailed("ps timed out")
+            if pid == 9:
+                return ProcessInfo(9, 1, "omp.exe", None)
+            if pid == 7:
+                return ProcessInfo(7, 1, "omp.exe", "100")
+            return None
+
+        unknown = []
+        with mock.patch.object(omp, "find_process", side_effect=lookup):
+            self.assertEqual(_platform.UNKNOWN, omp.record_liveness(json.loads(failed.read_text(encoding="utf-8"))))
+            removed = omp.prune_records(self.root, unknown=unknown)
+            with self.assertRaisesRegex(ValueError, "could not be verified; nothing submitted"):
+                omp.endpoint_record("refused", self.root)
+        self.assertEqual([dead], removed)
+        self.assertEqual({failed, refused}, set(unknown))
+        for path in (failed, failed_secret, refused, refused_secret, log_unknown, partial_unknown):
+            self.assertTrue(path.exists(), path.name)
+        self.assertFalse(dead.exists())
+
+    def test_doctor_reports_records_kept_as_unverifiable(self):
+        from cross_harness_messenger import doctor
+        self.write_record(8, "800", "lookup-failed")
+        with mock.patch.object(omp, "find_process", side_effect=_platform.ProcessLookupFailed("ps timed out")):
+            item = doctor.check_omp_registry(self.root, prune=True)
+        self.assertEqual("warn", item["status"])
+        self.assertEqual(["7.json", "8.json"], item["unknown"])
+        self.assertEqual([], item["pruned"])
+        self.assertTrue((self.directory / "8.json").exists())
+
     def test_broken_connection_is_ambiguous(self):
         current = ProcessInfo(7, 1, "omp.exe", "100")
-        with mock.patch.object(omp, "process_info", return_value=current), \
+        with mock.patch.object(omp, "find_process", return_value=current), \
                 mock.patch.object(omp, "_exchange", side_effect=OSError("connection lost")):
             result = omp.deliver("session-7", "body", "00000000-0000-4000-8000-000000000009", self.root)
         self.assertEqual("ambiguous", result["status"])
@@ -144,7 +189,7 @@ class OmpTransportTests(unittest.TestCase):
             captured.append(packet)
             return b'{"ok":true,"status":"submitted"}'
         body = "x" * 70000
-        with mock.patch.object(omp, "process_info", return_value=current), mock.patch.object(omp, "_exchange", exchange):
+        with mock.patch.object(omp, "find_process", return_value=current), mock.patch.object(omp, "_exchange", exchange):
             self.assertEqual("submitted", omp.deliver("session-7", body, "00000000-0000-4000-8000-000000000010", self.root)["status"])
         self.assertGreater(len(captured[0]), 65536)
         self.assertEqual(body, json.loads(captured[0])["text"])
@@ -169,7 +214,7 @@ class OmpLedgerTests(OmpTransportTests):
 
     def send(self, mid, exchange=None):
         current = ProcessInfo(7, 1, "omp.exe", "100")
-        with mock.patch.object(omp, "process_info", return_value=current), \
+        with mock.patch.object(omp, "find_process", return_value=current), \
                 mock.patch.object(omp, "_exchange", exchange or self.exchange):
             return self.sender.send("omp:session-7", "synthetic work", mid=mid)
 
@@ -193,7 +238,7 @@ class OmpLedgerTests(OmpTransportTests):
 
     def test_omp_unavailable_endpoint_fails_definitively_not_stuck_submitting(self):
         stale = ProcessInfo(7, 1, "omp.exe", "reused")
-        with mock.patch.object(omp, "process_info", return_value=stale), \
+        with mock.patch.object(omp, "find_process", return_value=stale), \
                 mock.patch.object(omp, "_exchange", side_effect=AssertionError("exchanged with a stale endpoint")):
             result = self.sender.send("omp:session-7", "synthetic work", mid=str(uuid.uuid4()))
         self.assertEqual("failed", result["status"])

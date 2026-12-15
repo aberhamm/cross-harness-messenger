@@ -9,7 +9,7 @@ import sys
 from typing import Any, Dict, Optional
 
 from .. import namespace as ns
-from .._platform import process_info
+from .._platform import ALIVE, DEAD, find_process, process_liveness
 
 _MAX_RECORD = 64 * 1024
 _MAX_REPLY = 1024 * 1024
@@ -57,11 +57,24 @@ def process_matches(current: Any, record: Dict[str, Any]) -> bool:
     except (ValueError, OverflowError):
         return False
 
-def record_is_live(record: Dict[str, Any]) -> bool:
-    """True when the record's PID still belongs to the process that wrote it."""
+def record_liveness(record: Dict[str, Any]) -> str:
+    """ALIVE, DEAD or UNKNOWN for the process that wrote *record*.
+
+    DEAD only when its PID is gone or now belongs to another process; a lookup
+    that failed, or a process whose start time cannot be read, is UNKNOWN.
+    """
     pid = record.get("pid")
-    current = process_info(pid) if isinstance(pid, int) and not isinstance(pid, bool) else None
-    return process_matches(current, record)
+    if not isinstance(pid, int) or isinstance(pid, bool) or pid <= 0:
+        return DEAD  # no process can ever match it
+    return process_liveness(pid, lambda current: process_matches(current, record), lookup=find_process)
+
+
+def record_is_live(record: Dict[str, Any]) -> bool:
+    """True only when the record's PID is verified to belong to the process that wrote it.
+
+    Unknown counts as not live: delivery must not go to an endpoint it cannot verify.
+    """
+    return record_liveness(record) == ALIVE
 
 
 def record_paths(root: Optional[Path] = None) -> list:
@@ -84,8 +97,11 @@ def endpoint_record(session_id: str, root: Optional[Path] = None) -> Dict[str, A
         raise ValueError("OMP extension endpoint is unavailable; nothing submitted")
     # A resumed or restarted session leaves its old record behind; only the
     # record whose process is still alive identifies the endpoint.
-    live = [record for record in matches if record_is_live(record)]
+    states = [(record, record_liveness(record)) for record in matches]
+    live = [record for record, state in states if state == ALIVE]
     if not live:
+        if any(state != DEAD for _, state in states):
+            raise ValueError("OMP extension endpoint could not be verified; nothing submitted")
         raise ValueError("OMP extension endpoint is stale; nothing submitted")
     if len(live) != 1:
         raise ValueError("OMP extension endpoint is ambiguous; nothing submitted")
@@ -105,11 +121,14 @@ def live_records(root: Optional[Path] = None) -> list:
     return live
 
 
-def prune_records(root: Optional[Path] = None, dry_run: bool = False) -> list:
-    """Remove records (and their secrets) whose process is gone or was replaced.
+def prune_records(root: Optional[Path] = None, dry_run: bool = False,
+                  unknown: Optional[list] = None) -> list:
+    """Remove records (and their secrets) whose process is definitely gone or was replaced.
 
     Uses the same identity test as delivery, so a PID reused by an unrelated
-    process still counts as dead. Returns the record paths removed (or that
+    process still counts as dead. A record whose process cannot be checked
+    (the lookup failed, or its start time is unreadable) is kept and, when
+    *unknown* is a list, appended to it. Returns the paths removed (or that
     would be removed with dry_run).
     """
     removed = []
@@ -118,7 +137,10 @@ def prune_records(root: Optional[Path] = None, dry_run: bool = False) -> list:
             record = _read_private(path)
         except (OSError, ValueError, json.JSONDecodeError):
             continue
-        if record_is_live(record):
+        state = record_liveness(record)
+        if state != DEAD:
+            if state != ALIVE and unknown is not None:
+                unknown.append(path)
             continue
         removed.append(path)
         if dry_run:
@@ -134,7 +156,7 @@ def prune_records(root: Optional[Path] = None, dry_run: bool = False) -> list:
             except OSError:
                 pass
     for pid, path in _failure_logs(root) + _partial_writes(root):
-        if _is_running_omp(pid):
+        if not _definitely_not_omp(pid):
             continue
         removed.append(path)
         if not dry_run:
@@ -170,9 +192,23 @@ def _failure_logs(root: Optional[Path] = None) -> list:
     return logs
 
 
-def _is_running_omp(pid: int) -> bool:
-    current = process_info(pid)
+def _omp_name(current: Any) -> bool:
     return bool(current and str(current.name or "").lower().startswith("omp"))
+
+
+def _is_running_omp(pid: int) -> bool:
+    try:
+        return _omp_name(find_process(pid))
+    except OSError:
+        return False
+
+
+def _definitely_not_omp(pid: int) -> bool:
+    """True only when *pid* is verified gone or verified to be something other than OMP."""
+    try:
+        return not _omp_name(find_process(pid))
+    except OSError:
+        return False
 
 
 def endpoint_failures(root: Optional[Path] = None) -> Dict[int, str]:

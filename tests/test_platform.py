@@ -75,6 +75,41 @@ class ProcessInfoTests(unittest.TestCase):
         child.wait(timeout=10)
         self.assertIsNone(_platform.process_info(child.pid))
 
+    def test_failed_lookup_is_unknown_not_dead(self):
+        # Regression: a ps that overran its time limit, or a Windows process
+        # snapshot that failed, read as "no such process".
+        alive = lambda current: True  # noqa: E731
+        with mock.patch.object(_platform, "IS_WINDOWS", False), \
+                mock.patch.object(_platform.subprocess, "run", side_effect=subprocess.TimeoutExpired("ps", 2)):
+            self.assertEqual(_platform.UNKNOWN, _platform.process_liveness(4242, alive))
+            self.assertIsNone(_platform.process_info(4242))  # identity checks still fail closed
+        gone = subprocess.CompletedProcess(["ps"], 1, "", "")
+        with mock.patch.object(_platform, "IS_WINDOWS", False), \
+                mock.patch.object(_platform.subprocess, "run", return_value=gone):
+            self.assertEqual(_platform.DEAD, _platform.process_liveness(4242, alive))
+
+    def test_windows_snapshot_failure_is_unknown_not_dead(self):
+        kernel32 = mock.Mock()
+        kernel32.CreateToolhelp32Snapshot.return_value = -1
+        with mock.patch.object(_platform, "IS_WINDOWS", True), \
+                mock.patch.object(_platform, "INVALID_HANDLE_VALUE", -1, create=True), \
+                mock.patch.object(_platform, "TH32CS_SNAPPROCESS", 2, create=True), \
+                mock.patch.object(_platform, "_kernel32", kernel32, create=True), \
+                mock.patch.object(_platform.ctypes, "get_last_error", return_value=8, create=True):
+            with self.assertRaises(_platform.ProcessLookupFailed):
+                _platform.find_process(4242)
+            self.assertEqual(_platform.UNKNOWN, _platform.process_liveness(4242, lambda current: True))
+            self.assertEqual([], _platform.list_processes())
+
+    def test_unreadable_start_time_is_unknown_and_mismatch_is_dead(self):
+        refused = _platform.ProcessInfo(4242, 1, "omp.exe", None)
+        self.assertEqual(_platform.UNKNOWN, _platform.process_liveness(4242, lambda c: True, lookup=lambda pid: refused))
+        other = _platform.ProcessInfo(4242, 1, "omp.exe", "later")
+        self.assertEqual(_platform.DEAD, _platform.process_liveness(4242, lambda c: c.start == "first",
+                                                                     lookup=lambda pid: other))
+        self.assertEqual(_platform.ALIVE, _platform.process_liveness(4242, lambda c: c.start == "later",
+                                                                      lookup=lambda pid: other))
+
     def test_posix_parser_preserves_start_spacing_and_spaced_command(self):
         output = "  123   45 Thu Dec  4 10:11:12 2026 /Applications/Visual Studio Code.app/Contents/MacOS/Electron\n"
         self.assertEqual(

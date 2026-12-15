@@ -14,7 +14,7 @@ import os
 from pathlib import Path
 import subprocess
 import sys
-from typing import List, Optional
+from typing import Callable, List, Optional
 
 IS_WINDOWS = sys.platform == "win32"
 
@@ -23,6 +23,13 @@ UNSUPPORTED_MESSAGE = (
     "that Windows does not provide, so it is not supported on Windows. "
     "Run the Codex side of the bridge on macOS or Linux (or WSL)."
 )
+
+ALIVE, DEAD, UNKNOWN = "alive", "dead", "unknown"
+
+
+class ProcessLookupFailed(OSError):
+    """The process table could not be read, so nothing is known about the PID."""
+
 
 @dataclass(frozen=True)
 class ProcessInfo:
@@ -119,15 +126,21 @@ def pid_alive(pid: int) -> bool:
     return True
 
 
+ERROR_NO_MORE_FILES = 18
+
+
 def _windows_process_rows():
+    """Every (pid, ppid, exe) in the process table; raises ProcessLookupFailed when it cannot be read."""
     snapshot = _kernel32.CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0)
     if snapshot == INVALID_HANDLE_VALUE:
-        return []
+        raise ProcessLookupFailed(ctypes.get_last_error(), "CreateToolhelp32Snapshot")
     rows = []
     try:
         entry = PROCESSENTRY32W()
         entry.dwSize = ctypes.sizeof(entry)
         more = _kernel32.Process32FirstW(snapshot, ctypes.byref(entry))
+        if not more and ctypes.get_last_error() != ERROR_NO_MORE_FILES:
+            raise ProcessLookupFailed(ctypes.get_last_error(), "Process32FirstW")
         while more:
             rows.append((int(entry.th32ProcessID), int(entry.th32ParentProcessID), entry.szExeFile))
             more = _kernel32.Process32NextW(snapshot, ctypes.byref(entry))
@@ -179,19 +192,28 @@ def _posix_processes() -> List[ProcessInfo]:
 
 
 def list_processes() -> List[ProcessInfo]:
-    """Return a snapshot of the process table."""
+    """Return a snapshot of the process table (empty when it cannot be read)."""
     if not IS_WINDOWS:
         return _posix_processes()
+    try:
+        rows = _windows_process_rows()
+    except ProcessLookupFailed:
+        return []
     processes = []
-    for pid, ppid, name in _windows_process_rows():
+    for pid, ppid, name in rows:
         details = _windows_process_details(pid)
         start, image = details if details is not None else (None, None)
         processes.append(ProcessInfo(pid, ppid, name, start, image))
     return processes
 
 
-def process_info(pid: int) -> Optional[ProcessInfo]:
-    """Return identity details for *pid*, or None when it no longer exists."""
+def find_process(pid: int) -> Optional[ProcessInfo]:
+    """Return identity details for *pid*, or None when no such process exists.
+
+    Raises ProcessLookupFailed when the lookup itself failed (ps timed out, the
+    process snapshot could not be taken): that says nothing about the PID. On
+    Windows a process that refuses OpenProcess is returned with start None.
+    """
     if not isinstance(pid, int) or isinstance(pid, bool) or pid <= 0:
         return None
     if not IS_WINDOWS:
@@ -201,10 +223,14 @@ def process_info(pid: int) -> Optional[ProcessInfo]:
                 capture_output=True, text=True, timeout=2,
                 env={**os.environ, "LC_ALL": "C", "TZ": "UTC"},
             )
-        except (FileNotFoundError, subprocess.TimeoutExpired):
-            return None
+        except (FileNotFoundError, subprocess.TimeoutExpired) as exc:
+            raise ProcessLookupFailed(f"ps failed: {type(exc).__name__}") from exc
         rows = _parse_posix_processes(result.stdout) if result.returncode == 0 else []
-        return rows[0] if rows else None
+        if rows:
+            return rows[0]
+        if result.returncode == 1 and not result.stdout.strip():
+            return None  # ps -p exits 1 with no rows when the PID does not exist
+        raise ProcessLookupFailed(f"ps -p {pid} gave no usable answer (exit {result.returncode})")
     row = next((row for row in _windows_process_rows() if row[0] == pid), None)
     if row is None:
         return None
@@ -213,3 +239,32 @@ def process_info(pid: int) -> Optional[ProcessInfo]:
     return ProcessInfo(row[0], row[1], row[2], start, image)
 
 
+def process_info(pid: int) -> Optional[ProcessInfo]:
+    """Return identity details for *pid*, or None when it does not exist or cannot be looked up.
+
+    For identity checks that must fail closed. Anything that deletes or
+    reclaims state must use process_liveness, which tells the two apart.
+    """
+    try:
+        return find_process(pid)
+    except ProcessLookupFailed:
+        return None
+
+
+def process_liveness(pid: int, same_process: Callable[[ProcessInfo], bool],
+                     lookup: Optional[Callable[[int], Optional[ProcessInfo]]] = None) -> str:
+    """ALIVE, DEAD or UNKNOWN for the process that *same_process* recognises.
+
+    DEAD only when the PID is definitely gone or definitely belongs to another
+    process (its start time does not match). A failed lookup, or a process
+    whose start time cannot be read, is UNKNOWN.
+    """
+    try:
+        current = (lookup or find_process)(pid)
+    except ProcessLookupFailed:
+        return UNKNOWN
+    if current is None:
+        return DEAD
+    if not isinstance(current.start, str) or not current.start:
+        return UNKNOWN
+    return ALIVE if same_process(current) else DEAD

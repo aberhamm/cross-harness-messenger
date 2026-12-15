@@ -231,8 +231,9 @@ def check_inbound() -> Dict[str, Any]:
 def check_omp_registry(root: Path, prune: bool = False) -> Dict[str, Any]:
     """Report (and with prune, remove) OMP extension records whose process is gone."""
     from .transports import omp
+    unknown: list = []
     try:
-        dead = omp.prune_records(root, dry_run=not prune)
+        dead = omp.prune_records(root, dry_run=not prune, unknown=unknown)
         failures = omp.endpoint_failures(root)
     except OSError as exc:
         return _check("omp_registry", "warn", f"could not read the OMP extension registry ({exc})")
@@ -241,6 +242,14 @@ def check_omp_registry(root: Path, prune: bool = False) -> Dict[str, Any]:
         return _check("omp_registry", "warn", f"{len(failures)} running OMP session(s) could not open a chm endpoint "
                       f"({detail})", fix="fix the cause above; the extension retries on the session's next turn",
                       failures={str(pid): reason for pid, reason in failures.items()}, dead=sorted(p.name for p in dead))
+    if unknown:
+        kept = sorted(path.name for path in unknown)
+        verb = "pruned" if prune else "found"
+        return _check("omp_registry", "warn", f"kept {len(kept)} OMP extension record(s) whose process could not be "
+                      f"checked ({', '.join(kept)}); {verb} {len(dead)} dead file(s)",
+                      fix="run `chm doctor` again; a record is only removed once its process is confirmed gone",
+                      unknown=kept, **({"pruned": sorted(p.name for p in dead)} if prune
+                                       else {"dead": sorted(p.name for p in dead)}))
     if not dead:
         return _check("omp_registry", "ok", "no dead OMP extension records")
     names = sorted(path.name for path in dead)

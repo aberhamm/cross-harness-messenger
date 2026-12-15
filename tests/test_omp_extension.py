@@ -103,7 +103,7 @@ class DoctorCheckTests(OmpExtensionCase):
     def check(self, running=()):
         starts = {pid: str(pid * 100) for pid in running}
         lookup = lambda pid: ProcessInfo(pid, 1, "omp", starts[pid]) if pid in starts else None  # noqa: E731
-        with mock.patch.object(omp, "process_info", side_effect=lookup):
+        with mock.patch.object(omp, "find_process", side_effect=lookup):
             return doctor.check_omp_extension(self.state)
 
     def test_omp_not_found_is_ok(self):
